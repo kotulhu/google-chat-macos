@@ -99,17 +99,22 @@ if let forwarded = message.forwardedMessage {
                     }
                     Text(attributedText)
                         .font(feedMessageFont)
+                        .foregroundColor(feedTextColor)
+                        // Selection must be enabled on the Text itself: putting
+                        // it after the bubble decorations can stop macOS from
+                        // making the text selectable.
+                        .textSelection(.enabled)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(message.isFromMe ? Color.blue.opacity(0.6) : Color(NSColor.controlBackgroundColor))
+                        .cornerRadius(16)
                         // Re-measure the wrapped height whenever the bubble's
                         // width changes. Without this, after the window narrows
                         // the text keeps the one-line height measured at the
                         // previous, wider width, so the second line is clipped.
+                        // Applied to the whole bubble, not the Text, so text
+                        // selection keeps working.
                         .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(message.isFromMe ? Color.blue.opacity(0.6) : Color(NSColor.controlBackgroundColor))
-                        .foregroundColor(feedTextColor)
-                        .cornerRadius(16)
-                        .textSelection(.enabled)
                         .environment(\.openURL, OpenURLAction { url in
                             NSWorkspace.shared.open(url)
                             return .handled
