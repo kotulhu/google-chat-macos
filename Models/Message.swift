@@ -159,6 +159,9 @@ struct Message: Identifiable, Equatable, Codable {
     let senderId: String?
     var reactions: [MessageReaction] = []
     var quotedMessage: QuotedMessage?
+    /// Chat-разметка с HTML-тегами (ссылки, упоминания и т.п.). Сохраняется,
+    /// чтобы извлекать ссылки, которые после очистки тегов исчезают из `text`.
+    var formattedText: String? = nil
     /// Present only for a message forwarded from another conversation.
     var forwardedMessage: ForwardedMessage?
     /// Server-format timestamp (`createTime` fallback) sent to the API inside
@@ -210,6 +213,7 @@ struct Message: Identifiable, Equatable, Codable {
         reactions: [MessageReaction] = [],
         quotedMessage: QuotedMessage? = nil,
         forwardedMessage: ForwardedMessage? = nil,
+        formattedText: String? = nil,
         lastUpdateTime: String? = nil,
         threadName: String? = nil,
         threadKey: String? = nil,
@@ -226,6 +230,7 @@ struct Message: Identifiable, Equatable, Codable {
         self.reactions = reactions
         self.quotedMessage = quotedMessage
         self.forwardedMessage = forwardedMessage
+        self.formattedText = formattedText
         self.lastUpdateTime = lastUpdateTime
         self.threadName = threadName
         self.threadKey = threadKey
@@ -245,6 +250,7 @@ struct Message: Identifiable, Equatable, Codable {
         reactions = try container.decodeIfPresent([MessageReaction].self, forKey: .reactions) ?? []
         quotedMessage = try container.decodeIfPresent(QuotedMessage.self, forKey: .quotedMessage)
         forwardedMessage = try container.decodeIfPresent(ForwardedMessage.self, forKey: .forwardedMessage)
+        formattedText = try container.decodeIfPresent(String.self, forKey: .formattedText)
         lastUpdateTime = try container.decodeIfPresent(String.self, forKey: .lastUpdateTime)
         threadName = try container.decodeIfPresent(String.self, forKey: .threadName)
         threadKey = try container.decodeIfPresent(String.self, forKey: .threadKey)
@@ -280,6 +286,7 @@ struct Message: Identifiable, Equatable, Codable {
         case reactions
         case quotedMessage
         case forwardedMessage
+        case formattedText
         case lastUpdateTime
         case threadName
         case threadKey

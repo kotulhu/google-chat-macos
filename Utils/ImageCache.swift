@@ -54,13 +54,15 @@ typealias ImageCache = AttachmentCache
 class MessageCache {
     static let shared = MessageCache()
     private let diskDirectory: URL
-    private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
+    /// Serialises encodes/writes so a slow poll snapshot cannot land after a
+    /// newer one for the same space. Encoding happens on this queue, never on
+    /// the main thread.
+    private let writeQueue = DispatchQueue(label: "GogolChat.MessageCache.write", qos: .utility)
     
     private init() {
         diskDirectory = CachePaths.baseDirectory.appendingPathComponent("Messages", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
-        encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
     }
     
@@ -73,12 +75,21 @@ class MessageCache {
         return try? decoder.decode([Message].self, from: data)
     }
     
-    /// Encodes and stores the messages of a space.
-    func set(_ messages: [Message], forSpaceId spaceId: String) {
-        guard let data = try? encoder.encode(messages) else {
-            return
+    /// Encodes and stores the messages of a space off the main thread.
+    ///
+    /// The encode + atomic write of a full message list used to run on the
+    /// MainActor inside every poll. It now runs on a private serial queue; the
+    /// optional completion reports back on the same queue (callers only use it
+    /// for perf beacons).
+    func set(_ messages: [Message], forSpaceId spaceId: String, completion: (() -> Void)? = nil) {
+        writeQueue.async {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            if let data = try? encoder.encode(messages) {
+                try? data.write(to: self.diskURL(forKey: spaceId), options: [.atomic])
+            }
+            completion?()
         }
-        try? data.write(to: diskURL(forKey: spaceId), options: [.atomic])
     }
     
     /// Deletes every cached message file.

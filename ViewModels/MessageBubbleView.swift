@@ -27,6 +27,8 @@ struct MessageBubbleView: View {
     var resolveQuotedMessage: ((String) -> Message?)? = nil
     /// Scrolls the feed to the original message of a quote.
     var onQuoteTap: ((String) -> Void)? = nil
+    /// Step 4: visibility store for deferring media size changes in intersecting rows.
+    var viewportVisibility: FeedViewportVisibility = .dummy
     
     @ObservedObject private var reactionHistory = ReactionHistoryStore.shared
     @ObservedObject private var config = ConfigManager.shared
@@ -94,7 +96,8 @@ if let forwarded = message.forwardedMessage {
                         message.text.attributedStringWithLinks(
                             mentionDisplayNames: mentionDisplayNames,
                             linkFont: feedLinkFont,
-                            linkColor: feedLinkColor
+                            linkColor: mainBubbleLinkColor,
+                            formattedText: message.formattedText
                         )
                     }
                     Text(attributedText)
@@ -115,10 +118,6 @@ if let forwarded = message.forwardedMessage {
                         // Applied to the whole bubble, not the Text, so text
                         // selection keeps working.
                         .fixedSize(horizontal: false, vertical: true)
-                        .environment(\.openURL, OpenURLAction { url in
-                            NSWorkspace.shared.open(url)
-                            return .handled
-                        })
                 }
                 
                 if !message.attachments.isEmpty {
@@ -127,7 +126,9 @@ if let forwarded = message.forwardedMessage {
                             AttachmentRow(
                                 attachment: attachment,
                                 message: message,
-                                accessToken: accessToken
+                                accessToken: accessToken,
+                                rowID: message.id,
+                                viewportVisibility: viewportVisibility
                             )
                         }
                     }
@@ -142,7 +143,9 @@ if let forwarded = message.forwardedMessage {
                             GifView(
                                 source: source,
                                 accessToken: accessToken,
-                                isVisible: isInViewport
+                                isVisible: isInViewport,
+                                rowID: message.id,
+                                viewportVisibility: viewportVisibility
                             ) {
                                 NSWorkspace.shared.open(source.url)
                             }
@@ -318,6 +321,13 @@ if let forwarded = message.forwardedMessage {
         configuredColor(for: "link", defaultColor: .blue)
     }
 
+    /// Link colour for the main bubble. On the outgoing blue bubble the default
+    /// system-blue link is almost indistinguishable from the background, so use
+    /// the bubble text colour there; the underline still marks it as a link.
+    private var mainBubbleLinkColor: Color {
+        message.isFromMe ? .white : feedLinkColor
+    }
+
     private var feedQuoteFont: Font {
         configuredFont(settings: config.fontSettings(for: "quote"), emphasized: false)
     }
@@ -415,16 +425,13 @@ if let forwarded = message.forwardedMessage {
                     let attributedText = text.attributedStringWithLinks(
                         mentionDisplayNames: mentionDisplayNames,
                         linkFont: feedLinkFont,
-                        linkColor: feedLinkColor
+                        linkColor: feedLinkColor,
+                        formattedText: forwarded.formattedText
                     )
                     Text(attributedText)
                         .font(feedMessageFont)
                         .foregroundColor(configuredColor(for: "text", defaultColor: .primary))
                         .textSelection(.enabled)
-                        .environment(\.openURL, OpenURLAction { url in
-                            NSWorkspace.shared.open(url)
-                            return .handled
-                        })
                 }
 
                 if !forwarded.attachments.isEmpty {
@@ -433,7 +440,9 @@ if let forwarded = message.forwardedMessage {
                             AttachmentRow(
                                 attachment: attachment,
                                 message: message,
-                                accessToken: accessToken
+                                accessToken: accessToken,
+                                rowID: message.id,
+                                viewportVisibility: viewportVisibility
                             )
                         }
                     }
@@ -535,6 +544,8 @@ struct AttachmentRow: View {
     let attachment: Attachment
     let message: Message
     let accessToken: String
+    var rowID: String = ""
+    @ObservedObject var viewportVisibility: FeedViewportVisibility = .dummy
     @State private var imageData: Data?
     @State private var isLoading = true
     /// Set while the row is inside the viewport. Nothing is downloaded before
@@ -550,9 +561,47 @@ struct AttachmentRow: View {
     /// probed pixel size *before* the bytes arrive, so the row occupies the same
     /// height in the loading and the loaded state and the feed never reflows.
     @State private var reservedAspectRatio: CGFloat = ImageDimensions.fallbackAspectRatio
+    /// Кадр в points по единому правилу `MediaLayout` (пока точный размер не
+    /// известен — резервный 4:3 320×240 pt). Фиксируется в `init`, чтобы
+    /// строка не меняла высоту после загрузки картинки.
+    @State private var reservedDisplaySize: CGSize = MediaLayout.fallbackSize
+    /// Deferred size discovered while intersecting viewport (Step 4).
+    @State private var pendingReservedPixelSize: CGSize?
 
     /// GIF-состояние (запасной источник — GIF-вложение).
     @State private var gifSource: GifSource?
+
+    init(attachment: Attachment, message: Message, accessToken: String, rowID: String = "", viewportVisibility: FeedViewportVisibility = .dummy) {
+        self.attachment = attachment
+        self.message = message
+        self.accessToken = accessToken
+        self.rowID = rowID
+        self._viewportVisibility = ObservedObject(wrappedValue: viewportVisibility)
+        // Берём запомненное соотношение сторон ещё до первой разметки, иначе
+        // строка сначала встанет с фолбэком 16:9, а после срабатывания пробы
+        // разрастётся (для высокой картинки — с ~339 до 500 пт). FeedViewportAnchor
+        // воспринимает это как изменение контента и тянет скролл обратно на
+        // изображение, мешая пролистывать ленту вверх.
+        let key = attachment.resourceName ?? attachment.name
+        if let size = ImageDimensions.shared.cachedSize(forKey: key), size.height > 0 {
+            let slot = MediaLayout.displaySize(forPixelSize: size)
+            _reservedAspectRatio = State(initialValue: size.width / size.height)
+            _wasReservedFromProbe = State(initialValue: true)
+            _reservedDisplaySize = State(initialValue: slot)
+#if DEBUG
+            MediaLayout.logSlotOnce(key: key, pixel: size, slot: slot)
+#endif
+        } else {
+            _reservedAspectRatio = State(initialValue: ImageDimensions.fallbackAspectRatio)
+            _wasReservedFromProbe = State(initialValue: false)
+            _reservedDisplaySize = State(initialValue: MediaLayout.fallbackSize)
+        }
+        _imageData = State(initialValue: nil)
+        _isLoading = State(initialValue: true)
+        _isInViewport = State(initialValue: false)
+        _fileSize = State(initialValue: 0)
+        _gifSource = State(initialValue: nil)
+    }
 
     private static let maxImageHeight: CGFloat = 500
     /// Grace period between a row becoming visible and its download starting.
@@ -572,8 +621,17 @@ struct AttachmentRow: View {
             // scroll into view, and flicking through a long feed should not
             // start downloads for pictures the reader never stopped on. Leaving
             // the viewport cancels the pending work through `task(id:)`.
-            .onAppear { isInViewport = true }
+            .onAppear {
+                isInViewport = true
+                applyCachedAspectRatio()
+            }
             .onDisappear { isInViewport = false }
+            .onChange(of: viewportVisibility.intersectingIDs) { _ in
+                flushPendingReservedSizeIfAllowed()
+            }
+            .onChange(of: viewportVisibility.mode) { _ in
+                flushPendingReservedSizeIfAllowed()
+            }
             .task(id: isInViewport) {
                 guard isInViewport else { return }
                 if attachment.isGif {
@@ -581,15 +639,17 @@ struct AttachmentRow: View {
                     return
                 }
                 guard attachment.isImage else { return }
+                // Settle the slot height before any delay or download, using the
+                // remembered ratio when we have one so the first layout is already
+                // the final height.
+                applyCachedAspectRatio()
+                await resolveDimensions()
+                guard !Task.isCancelled else { return }
                 // Cached bytes cost nothing to show, so they skip the delay.
                 if ImageCache.shared.get(forKey: imageCacheKey) == nil {
                     try? await Task.sleep(for: .seconds(Self.imageLoadDelay))
                     guard !Task.isCancelled else { return }
                 }
-                // The slot height is settled before the bytes are requested, so
-                // the picture cannot reflow the feed when it arrives.
-                await resolveDimensions()
-                guard !Task.isCancelled else { return }
                 await loadImage()
             }
             // Разрешение GIF-источника происходит один раз при создании строки.
@@ -608,9 +668,10 @@ struct AttachmentRow: View {
             } else if attachment.isImage {
                 if let imageData, let nsImage = NSImage(data: imageData) {
                     VStack(alignment: .leading, spacing: 4) {
-                        imageSlot(aspectRatio: reservedAspectRatio) {
+                        imageSlot {
                             Image(nsImage: nsImage)
                                 .resizable()
+                                .aspectRatio(contentMode: .fit)
                         }
                         Button(L.str("download")) {
                             downloadFile(from: attachment.url)
@@ -623,7 +684,7 @@ struct AttachmentRow: View {
                     .cornerRadius(8)
                 } else if isLoading {
                     VStack(alignment: .leading, spacing: 4) {
-                        imageSlot(aspectRatio: reservedAspectRatio) {
+                        imageSlot {
                             HStack {
                                 ProgressView()
                                     .controlSize(.small)
@@ -641,7 +702,7 @@ struct AttachmentRow: View {
                     // collapse the row, otherwise an offline burst of failures
                     // would reflow the whole feed at once.
                     VStack(alignment: .leading, spacing: 4) {
-                        imageSlot(aspectRatio: reservedAspectRatio) {
+                        imageSlot {
                             HStack {
                                 Image(systemName: "exclamationmark.triangle")
                                 Text(L.str("load.failed"))
@@ -686,14 +747,26 @@ struct AttachmentRow: View {
         }
     }
     
-    /// Lays the image out at a fixed height derived from its aspect ratio, so the
-    /// placeholder and the decoded picture occupy exactly the same space and the
-    /// row height does not change when the download finishes.
-    private func imageSlot<Content: View>(aspectRatio: CGFloat, @ViewBuilder content: () -> Content) -> some View {
-        content()
-            .aspectRatio(aspectRatio, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: Self.maxImageHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+    /// Lays the image out at a fixed size so the placeholder and the decoded
+    /// picture occupy exactly the same space and the row height does not change
+    /// when the download finishes.
+    ///
+    /// Новый контур (`MediaLayout.isUnifiedEnabled`): кадр в points по единому
+    /// правилу (максимум 320×240, без апскейла, короткая сторона >= 48 pt),
+    /// картинка вписывается пропорционально через `.aspectRatio(.fit)`.
+    /// Старый контур оставлен переключателем для сравнения.
+    @ViewBuilder
+    private func imageSlot<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        if MediaLayout.isUnifiedEnabled {
+            content()
+                .frame(width: reservedDisplaySize.width, height: reservedDisplaySize.height)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        } else {
+            content()
+                .aspectRatio(reservedAspectRatio, contentMode: .fit)
+                .frame(maxWidth: .infinity, maxHeight: Self.maxImageHeight)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+        }
     }
 
     /// GIF-контент: через GifLoader + GifView. Место резервируется до загрузки
@@ -705,7 +778,9 @@ struct AttachmentRow: View {
                 GifView(
                     source: source,
                     accessToken: accessToken,
-                    isVisible: isInViewport
+                    isVisible: isInViewport,
+                    rowID: rowID,
+                    viewportVisibility: viewportVisibility
                 ) {
                     NSWorkspace.shared.open(source.url)
                 }
@@ -726,28 +801,96 @@ struct AttachmentRow: View {
             .frame(maxWidth: 320, maxHeight: 240)
     }
 
-    /// Falls back to the decoded image's own ratio only when the header probe
-    /// never answered. When it did, `reservedAspectRatio` is what the row was
-    /// laid out with before the bytes were requested and must stand, otherwise
-    /// the very picture we reserved room for would still move everything below
-    /// it when it lands.
-    private func adoptAspectRatioIfProbeMissed(_ image: NSImage) {
+    /// Remembers the decoded image's **pixel** size (ImageIO/bitmap, with EXIF
+    /// orientation) so the next launch can reserve the exact slot without a
+    /// network round trip. Never reads `NSImage.size` in points and never
+    /// changes the current slot size, so the feed does not reflow.
+    private func rememberDimensions(from data: Data, forKey key: String) {
+        let size = ImageDimensionProbe.size(fromPartial: data)
+            ?? NSImage(data: data).flatMap { MediaLayout.pixelSize(of: $0) }
+        guard let size, size.width > 0, size.height > 0 else { return }
+        ImageDimensions.shared.store(size, forKey: key,
+                                     kind: attachment.isGif ? "gif" : "image")
+    }
+
+    /// Applies a previously measured ratio at first appearance, so a picture
+    /// whose size the background sniffer resolved before this row was created
+    /// does not have to sit on the 4:3 fallback.
+    ///
+    /// No-op when `init` already took the size from cache. In Step 4 newRules
+    /// mode, applying a newly discovered size is deferred while the row
+    /// intersects the viewport to avoid visible jumps.
+    private func applyCachedAspectRatio() {
         guard !wasReservedFromProbe else { return }
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return }
-        reservedAspectRatio = size.width / size.height
+        guard let cached = ImageDimensions.shared.cachedSize(forKey: imageCacheKey),
+              cached.height > 0 else { return }
+        if viewportVisibility.shouldDeferMediaResize(for: rowID) {
+            pendingReservedPixelSize = cached
+#if DEBUG
+            if ReactionDiagnosticsLogger.shared.isEnabled {
+                ReactionDiagnosticsLogger.shared.log(
+                    stage: "scroll_anchor",
+                    messageId: String(rowID.suffix(6)),
+                    spaceId: nil,
+                    createdTime: nil,
+                    loadedVia: "AttachmentRow",
+                    fields: [
+                        "event": "defer_media_size",
+                        "reason": "intersects_viewport",
+                        "kind": "image",
+                        "pixelWidth": Int(cached.width.rounded()),
+                        "pixelHeight": Int(cached.height.rounded())
+                    ]
+                )
+            }
+#endif
+            return
+        }
+        reservedAspectRatio = cached.width / cached.height
+        reservedDisplaySize = MediaLayout.displaySize(forPixelSize: cached)
+        wasReservedFromProbe = true
+    }
+
+    private func flushPendingReservedSizeIfAllowed() {
+        guard let cached = pendingReservedPixelSize else { return }
+        guard !viewportVisibility.shouldDeferMediaResize(for: rowID) else { return }
+        guard cached.height > 0 else { return }
+        reservedAspectRatio = cached.width / cached.height
+        reservedDisplaySize = MediaLayout.displaySize(forPixelSize: cached)
+        wasReservedFromProbe = true
+        pendingReservedPixelSize = nil
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor",
+                messageId: String(rowID.suffix(6)),
+                spaceId: nil,
+                createdTime: nil,
+                loadedVia: "AttachmentRow",
+                fields: [
+                    "event": "apply_deferred_media_size",
+                    "kind": "image",
+                    "pixelWidth": Int(cached.width.rounded()),
+                    "pixelHeight": Int(cached.height.rounded())
+                ]
+            )
+        }
+#endif
     }
 
     /// Asks the server for just the first bytes of the image so the slot can be
     /// laid out at its final height before the full download completes. Falls
-    /// back to a remembered size from a previous run, and finally to 16:9.
+    /// back to a remembered size from a previous run, and finally to 4:3.
+    ///
+    /// `reservedDisplaySize` is set once in `init` (from cache or the 4:3
+    /// fallback) and must not be overwritten here — otherwise the row height
+    /// changes after the first layout and `FeedViewportAnchor` yanks the scroll
+    /// back onto the image (feed jerking). We still probe and store the size in
+    /// the cache so the next launch lays out correctly from the start.
     private func resolveDimensions() async {
         let key = imageCacheKey
         if let cached = ImageDimensions.shared.cachedSize(forKey: key) {
-            await MainActor.run {
-                self.reservedAspectRatio = cached.width / cached.height
-                self.wasReservedFromProbe = true
-            }
+            // init already applied this value; nothing to do.
             return
         }
 
@@ -755,10 +898,9 @@ struct AttachmentRow: View {
             await self.probeImageDimensions()
         }
         guard !Task.isCancelled, let measured else { return }
-        await MainActor.run {
-            self.reservedAspectRatio = measured.width / measured.height
-            self.wasReservedFromProbe = true
-        }
+        // Store for future launches; keep the slot height fixed so the feed
+        // doesn't reflow while this image is still landing.
+        ImageDimensions.shared.store(measured, forKey: key)
     }
 
     /// Fetches a small byte range and reads the pixel size out of the image
@@ -790,10 +932,9 @@ struct AttachmentRow: View {
             PerfBeacon.measure("Image", phase: "nsImageDecode", minMs: 3, detail: "cacheHit, bytes=\(cachedData.count)") {
                 _ = NSImage(data: cachedData)
             }
-            if let nsImage = NSImage(data: cachedData) {
-                rememberDimensions(of: nsImage, forKey: cacheKey)
+            if NSImage(data: cachedData) != nil {
+                rememberDimensions(from: cachedData, forKey: cacheKey)
                 await MainActor.run {
-                    adoptAspectRatioIfProbeMissed(nsImage)
                     self.imageData = cachedData
                     self.isLoading = false
                 }
@@ -814,10 +955,9 @@ struct AttachmentRow: View {
             PerfBeacon.measure("Image", phase: "nsImageDecode", minMs: 3, detail: "network, bytes=\(data.count)") {
                 _ = NSImage(data: data)
             }
-            if let nsImage = NSImage(data: data) {
-                rememberDimensions(of: nsImage, forKey: cacheKey)
+            if NSImage(data: data) != nil {
+                rememberDimensions(from: data, forKey: cacheKey)
                 await MainActor.run {
-                    adoptAspectRatioIfProbeMissed(nsImage)
                     self.imageData = data
                     self.isLoading = false
                 }
@@ -838,14 +978,6 @@ struct AttachmentRow: View {
 
     private var imageCacheKey: String {
         attachmentCacheKey
-    }
-
-    /// Remembers a decoded image's pixel size so the next render can reserve
-    /// the exact slot height without a network round trip.
-    private func rememberDimensions(of image: NSImage, forKey key: String) {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return }
-        ImageDimensions.shared.store(CGSize(width: size.width, height: size.height), forKey: key)
     }
 
     private var attachmentCacheKey: String {

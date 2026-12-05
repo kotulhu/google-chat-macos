@@ -16,9 +16,9 @@ public enum L {
     /// The check uses the user's preferred language list (ordered) rather than
     /// `Locale.current` because on macOS that list reflects the system language
     /// setting, which is what drives the OS-level UI language.
-    public static var isRussian: Bool {
+    public static let isRussian: Bool = {
         Locale.preferredLanguages.first?.lowercased().hasPrefix("ru") ?? false
-    }
+    }()
 
     /// The dictionary that is active for the current locale.
     public static var strings: [String: String] {

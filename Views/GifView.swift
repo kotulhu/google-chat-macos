@@ -6,21 +6,41 @@ private struct SendableImage: @unchecked Sendable { let image: NSImage }
 
 /// NSImageView с включённой анимацией GIF. `animates = false` показывает
 /// первый кадр — используется, когда сообщение ушло из viewport.
+///
+/// `sizeThatFits` возвращает вычисленный кадр контейнера в points (а не
+/// intrinsicContentSize картинки), а hugging/compression выставлены в
+/// `.defaultLow`, чтобы NSImageView не «распирал» раскладку LazyVStack.
 struct AnimatedGifImage: NSViewRepresentable {
     let image: NSImage
     let animates: Bool
+    /// Кадр в points, рассчитанный по единому правилу `MediaLayout`.
+    let displaySize: CGSize
 
     func makeNSView(context: Context) -> NSImageView {
         let view = NSImageView()
         view.imageScaling = .scaleProportionallyUpOrDown
         view.image = image
         view.animates = animates
+        configurePriorities(view)
         return view
     }
 
     func updateNSView(_ view: NSImageView, context: Context) {
         if view.image !== image { view.image = image }
         if view.animates != animates { view.animates = animates }
+        view.imageScaling = .scaleProportionallyUpOrDown
+        configurePriorities(view)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSImageView, context: Context) -> CGSize? {
+        CGSize(width: max(displaySize.width, 1), height: max(displaySize.height, 1))
+    }
+
+    private func configurePriorities(_ view: NSImageView) {
+        view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.defaultLow, for: .vertical)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
     }
 }
 
@@ -28,26 +48,33 @@ struct AnimatedGifImage: NSViewRepresentable {
 /// декодирование — вне главного потока, анимация — только у видимых строк.
 ///
 /// - Размер: максимум 320×240 pt, пропорции сохраняются.
-/// - Место резервируется ДО загрузки (запасное соотношение 4:3), после
-///   загрузки высота меняется один раз.
+/// - Место резервируется ДО загрузки (кэш размеров или 4:3).
 /// - Состояния: загрузка (заглушка с индикатором), ошибка ("GIF недоступен" + ссылка).
 struct GifView: View {
     let source: GifSource
     let accessToken: String
     /// Анимация включена только когда строка находится в viewport.
     var isVisible: Bool = true
+    /// Feed row id (message id) for Step 4 viewport deferral.
+    var rowID: String = ""
+    @ObservedObject var viewportVisibility: FeedViewportVisibility = .dummy
     let onOpenLink: () -> Void
 
     @State private var image: NSImage?
     @State private var loadError = false
-    @State private var resolvedSize: CGSize = CGSize(width: 320, height: 240) // резерв 4:3
+    /// Pixel size of the first GIF frame. Starts from a remembered measurement
+    /// (or 4:3) so the first layout already matches the loaded GIF whenever
+    /// possible.
+    @State private var resolvedPixelSize: CGSize?
+    /// Real size discovered while row intersects viewport; applied after exit.
+    @State private var pendingPixelSize: CGSize?
 
     var body: some View {
         Group {
             if loadError {
                 errorView
             } else if let image {
-                AnimatedGifImage(image: image, animates: isVisible)
+                AnimatedGifImage(image: image, animates: isVisible, displaySize: displaySize)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture { onOpenLink() }
@@ -58,8 +85,14 @@ struct GifView: View {
         // Обёртка вписывает GIF в доступное место: картинка уменьшается по
         // ширине/высоте с сохранением пропорций и не выходит за видимый край.
         // Без `.cornerRadius` / `clipShape`, поэтому углы не обрезаются.
-        .aspectRatio(resolvedSize.width / resolvedSize.height, contentMode: .fit)
-        .frame(maxWidth: resolvedSize.width, maxHeight: resolvedSize.height)
+        .aspectRatio(displaySize.width / max(displaySize.height, 1), contentMode: .fit)
+        .frame(maxWidth: displaySize.width, maxHeight: displaySize.height)
+        .onChange(of: viewportVisibility.intersectingIDs) { _ in
+            flushPendingPixelSizeIfAllowed()
+        }
+        .onChange(of: viewportVisibility.mode) { _ in
+            flushPendingPixelSizeIfAllowed()
+        }
         // Загрузка НЕ привязана к жизненному циклу строки: GifLoader создаёт
         // detached-задачу, уход из viewport её не отменяет.
         .task {
@@ -80,13 +113,89 @@ struct GifView: View {
                 loadError = true
                 return
             }
-            if decoded.size.width > 0, decoded.size.height > 0 {
-                let scale = min(320 / decoded.size.width, 240 / decoded.size.height, 1)
-                resolvedSize = CGSize(width: decoded.size.width * scale,
-                                      height: decoded.size.height * scale)
+            if let pixel = ImageDimensionProbe.size(fromPartial: data) ?? MediaLayout.pixelSize(of: decoded),
+               pixel.width > 0, pixel.height > 0 {
+                ImageDimensions.shared.store(pixel, forKey: source.url.absoluteString, kind: "gif")
+                if viewportVisibility.shouldDeferMediaResize(for: rowID) {
+                    pendingPixelSize = pixel
+#if DEBUG
+                    if ReactionDiagnosticsLogger.shared.isEnabled {
+                        ReactionDiagnosticsLogger.shared.log(
+                            stage: "scroll_anchor",
+                            messageId: String(rowID.suffix(6)),
+                            spaceId: nil,
+                            createdTime: nil,
+                            loadedVia: "GifView",
+                            fields: [
+                                "event": "defer_media_size",
+                                "reason": "intersects_viewport",
+                                "kind": "gif",
+                                "pixelWidth": Int(pixel.width.rounded()),
+                                "pixelHeight": Int(pixel.height.rounded())
+                            ]
+                        )
+                    }
+#endif
+                } else {
+                    resolvedPixelSize = pixel
+                    pendingPixelSize = nil
+                }
+#if DEBUG
+                MediaLayout.logSlotOnce(
+                    key: source.url.absoluteString,
+                    pixel: pixel,
+                    slot: Self.slotSize(forPixelSize: pixel)
+                )
+#endif
             }
             image = decoded
         }
+    }
+
+    /// Slot size used for layout in points: decoded first-frame pixels, else a
+    /// cached measurement, else the API size, else the 4:3 fallback.
+    private var displaySize: CGSize {
+        if let pixel = resolvedPixelSize { return Self.slotSize(forPixelSize: pixel) }
+        if let cached = ImageDimensions.shared.cachedSize(forKey: source.url.absoluteString) {
+            return Self.slotSize(forPixelSize: cached)
+        }
+        if let width = source.width, let height = source.height, width > 0, height > 0 {
+            return Self.slotSize(forPixelSize: CGSize(width: width, height: height))
+        }
+        return MediaLayout.isUnifiedEnabled ? MediaLayout.fallbackSize : CGSize(width: 320, height: 240)
+    }
+
+    private static func slotSize(forPixelSize pixel: CGSize) -> CGSize {
+        if MediaLayout.isUnifiedEnabled {
+            return MediaLayout.displaySize(forPixelSize: pixel)
+        }
+        // Старый контур — для сравнения через mediaUnifiedSizing.
+        let scale = min(320 / pixel.width, 240 / pixel.height, 1)
+        return CGSize(width: pixel.width * scale, height: pixel.height * scale)
+    }
+
+    private func flushPendingPixelSizeIfAllowed() {
+        guard let pending = pendingPixelSize else { return }
+        guard !viewportVisibility.shouldDeferMediaResize(for: rowID) else { return }
+        resolvedPixelSize = pending
+        pendingPixelSize = nil
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor",
+                messageId: String(rowID.suffix(6)),
+                spaceId: nil,
+                createdTime: nil,
+                loadedVia: "GifView",
+                fields: [
+                    "event": "apply_deferred_media_size",
+                    "kind": "gif",
+                    "pixelWidth": Int(pending.width.rounded()),
+                    "pixelHeight": Int(pending.height.rounded())
+                ]
+            )
+        }
+#endif
     }
 
     private var loadingView: some View {

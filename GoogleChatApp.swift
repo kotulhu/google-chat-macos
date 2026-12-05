@@ -12,6 +12,9 @@ struct ChatSandboxApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var authManager = GoogleAuthManager()
     @State private var showAbout = false
+#if DEBUG
+    @AppStorage("feedScrollMode") private var feedScrollMode: String = FeedScrollMode.newRules.rawValue
+#endif
     
     /// The application entry point: owns the window group, the settings scene
     /// and the app menu commands (About / Settings).
@@ -46,12 +49,25 @@ struct ChatSandboxApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
             #if DEBUG
-            CommandGroup(after: .appSettings) {
-                Section("Debug") {
-                    Button("Dump reactions report") {
-                        NotificationCenter.default.post(name: .dumpReactionsReport, object: nil)
-                    }
-                    .keyboardShortcut("r", modifiers: [.command, .option])
+            CommandMenu("Debug") {
+                Button("Dump reactions report") {
+                    NotificationCenter.default.post(name: .dumpReactionsReport, object: nil)
+                }
+                .keyboardShortcut("r", modifiers: [.command, .option])
+
+                Divider()
+                Text("Scroll strategy (feedScrollMode)")
+                Picker("Scroll strategy", selection: $feedScrollMode) {
+                    Text("Legacy (old behavior)").tag(FeedScrollMode.legacy.rawValue)
+                    Text("New (newRules: anchor/compensation)").tag(FeedScrollMode.newRules.rawValue)
+                    Text("Observation (log only)").tag(FeedScrollMode.observation.rawValue)
+                }
+                .pickerStyle(.inline)
+
+                Divider()
+                Button("Open diagnostics log folder") {
+                    let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/GogolChat")
+                    NSWorkspace.shared.open(dir)
                 }
             }
             #endif

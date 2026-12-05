@@ -1003,6 +1003,84 @@ class GoogleChatService {
         }
         return data
     }
+
+    /// Sniffs image pixel size (EXIF-normalized) by reading only the beginning
+    /// of the resource. Uses Range request first; if the server ignores Range /
+    /// returns 200 or redirects, reads the stream incrementally and stops as
+    /// soon as dimensions are known.
+    func sniffMediaPixelSize(url: URL, useBearer: Bool) async -> CGSize? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        if useBearer {
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let size = try await sniffSizeByStreaming(request: request)
+            if size != nil { return size }
+
+            // If bearer was used and we got nothing useful, try one token refresh
+            // path by making a lightweight authorized probe when unauthorized.
+            // (The streaming path already consumed response; 401 is handled below
+            // by a retry with refreshed token.)
+            return nil
+        } catch {
+            // Retry once on 401 with refreshed token.
+            if useBearer, (error as NSError).code == 401 || isUnauthorized(error) {
+                let refreshed = await authManager?.refreshAccessToken() ?? false
+                guard refreshed, let newToken = authManager?.accessToken else { return nil }
+                self.accessToken = newToken
+                var retry = URLRequest(url: url)
+                retry.httpMethod = "GET"
+                retry.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+                retry.setValue("Bearer \(newToken)", forHTTPHeaderField: "Authorization")
+                return try? await sniffSizeByStreaming(request: retry)
+            }
+            return nil
+        }
+    }
+
+    private func isUnauthorized(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return ns.domain == "MediaSniff" && ns.code == 401
+    }
+
+    /// Streams response bytes incrementally and returns as soon as image size is
+    /// detected. Cancels the underlying transfer early to avoid full download.
+    private func sniffSizeByStreaming(request: URLRequest) async throws -> CGSize? {
+        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 401 {
+                throw NSError(domain: "MediaSniff", code: 401)
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                return nil
+            }
+            // 200 OK (Range ignored) or 206 Partial Content are both acceptable:
+            // we read incrementally and stop when size is known.
+        }
+
+        var buffer = Data()
+        buffer.reserveCapacity(64 * 1024)
+        var chunks = 0
+        for try await byte in bytes {
+            buffer.append(byte)
+            // Probe periodically to keep overhead low.
+            if buffer.count == 10 || buffer.count == 512 || buffer.count == 2048 || buffer.count == 8192 || buffer.count % 16384 == 0 {
+                if let size = ImageDimensionProbe.size(fromPartial: buffer) {
+                    return size
+                }
+            }
+            // Safety cap: do not read forever if format is unknown.
+            if buffer.count >= 2_000_000 {
+                return ImageDimensionProbe.size(fromPartial: buffer)
+            }
+            chunks += 1
+            _ = chunks
+        }
+        return ImageDimensionProbe.size(fromPartial: buffer)
+    }
     
     /// Updates the token used for subsequent API calls.
     func updateToken(_ newToken: String) {

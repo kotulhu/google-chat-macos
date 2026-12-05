@@ -51,6 +51,24 @@ class ChatViewModel: NSObject,ObservableObject {
     private var sentNotificationIds = Set<String>()
     @Published private var threadReadMarks: [String: Date] = [:]
 
+    private struct ThreadUnreadKey: Hashable {
+        let spaceId: String
+        let threadName: String
+    }
+
+    /// Bumped whenever anything that affects a feed row's thread label can
+    /// change (messages, fetched replies, expansion/loading flags, read marks).
+    /// The per-thread index is rebuilt once for each new revision instead of
+    /// being recomputed by every row during layout.
+    private var threadInfoRevision = 0
+    private var cachedThreadInfoRevision = -1
+    private var threadRepliesByThread: [String: [Message]] = [:]
+    private var unreadRepliesByThread: [ThreadUnreadKey: Int] = [:]
+
+    private func invalidateThreadInfo() {
+        threadInfoRevision &+= 1
+    }
+
     /// Newest incoming message timestamp already observed per space this
     /// session. The first sighting only seeds the mark, so history that was
     /// already unread cannot spray popups; from then on a message newer than
@@ -102,6 +120,10 @@ class ChatViewModel: NSObject,ObservableObject {
     private lazy var reactionViewportController = ViewportRefreshController { [weak self] messageId in
         await self?.loadReactions(for: messageId, force: true)
     }
+
+    /// Shadow feed diff pipeline (Step 3): computes diff/rows in background,
+    /// logs #if DEBUG summary, never drives the live feed/scroll.
+    private let feedPipeline = FeedPipeline()
 
     // MARK: - Reaction load state machine & queue
 
@@ -457,6 +479,7 @@ class ChatViewModel: NSObject,ObservableObject {
         for index in messages.indices where messages[index].isFromMe {
             messages[index].authorName = currentUserDisplayName
         }
+        invalidateThreadInfo()
         objectWillChange.send()
     }
     /// Resolves the current user's People API ID via the service, normalizes it
@@ -601,6 +624,7 @@ class ChatViewModel: NSObject,ObservableObject {
             currentUserName: currentUserName
         )
         nameResolver.configure(service: chatService!)
+        Task { await MediaDimensionSniffer.shared.serviceDidBecomeAvailable(chatService) }
         nameResolverSubscription?.cancel()
         nameResolverSubscription = nameResolver.objectWillChange.sink { [weak self] _ in
             guard let self else { return }
@@ -609,6 +633,7 @@ class ChatViewModel: NSObject,ObservableObject {
                     let resolved = self.nameResolver.displayName(for: senderId)
                     if self.messages[i].authorName != resolved {
                         self.messages[i].authorName = resolved
+                        invalidateThreadInfo()
                     }
                 }
             }
@@ -618,6 +643,7 @@ class ChatViewModel: NSObject,ObservableObject {
         sentNotificationIds.removeAll()
         lastKnownIncoming.removeAll()
         threadReadMarks.removeAll()
+        invalidateThreadInfo()
         print("🧹 sentNotificationIds cleared")
         Task {
             await setCurrentUserId()
@@ -725,6 +751,7 @@ class ChatViewModel: NSObject,ObservableObject {
     private func saveThreadLastReadTimestamp(_ date: Date, spaceId: String, threadName: String) {
         let key = threadReadKey(spaceId: spaceId, threadName: threadName)
         threadReadMarks[key] = date
+        invalidateThreadInfo()
         defaults.set(date, forKey: key)
     }
 
@@ -746,18 +773,14 @@ class ChatViewModel: NSObject,ObservableObject {
 
     func unreadReplyCount(inThreadNamed threadName: String?, spaceId: String) -> Int {
         guard let threadName, !threadName.isEmpty else { return 0 }
-        let replies = replies(inThreadNamed: threadName).filter { !$0.isFromMe }
-        guard let lastRead = threadLastReadTimestamp(spaceId: spaceId, threadName: threadName) else {
-            return 0
-        }
-        return replies.filter { $0.timestamp > lastRead }.count
+        return unreadCount(forThread: threadName, spaceId: spaceId)
     }
 
     func hasUnreadReplies(for message: Message, in spaceId: String) -> Bool {
         guard !message.isThreadReply,
               let threadName = message.threadName,
               !threadName.isEmpty else { return false }
-        return unreadReplyCount(inThreadNamed: threadName, spaceId: spaceId) > 0
+        return unreadCount(forThread: threadName, spaceId: spaceId) > 0
     }
 
     /// Advances the local read position for a reply once its row is visible.
@@ -863,6 +886,23 @@ class ChatViewModel: NSObject,ObservableObject {
         let generation = (messageLoadGeneration[space.id] ?? 0) + 1
         messageLoadGeneration[space.id] = generation
         isLoading = true
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor",
+                messageId: "",
+                spaceId: space.id,
+                createdTime: nil,
+                loadedVia: nil,
+                fields: [
+                    "event": "poll_start",
+                    "source": "poll_timer_5s",
+                    "generation": generation,
+                    "messagesCount": self.messages.count,
+                ]
+            )
+        }
+#endif
         defer {
             if messageLoadGeneration[space.id] == generation {
                 isLoading = false
@@ -893,7 +933,15 @@ class ChatViewModel: NSObject,ObservableObject {
             } else {
                 self.messages = []
             }
+            invalidateThreadInfo()
             messagesSpaceId = space.id
+
+            // Shadow baseline for this space (cache snapshot).
+            let cachePipelineMessages = self.messages
+            let cachePipelineSpaceId = space.id
+            Task.detached(priority: .utility) { [feedPipeline] in
+                await feedPipeline.ingest(spaceId: cachePipelineSpaceId, messages: cachePipelineMessages, source: "cache")
+            }
         }
 
         do {
@@ -972,12 +1020,43 @@ class ChatViewModel: NSObject,ObservableObject {
             PerfBeacon.start("Lenta", phase: "assign")
             if mergedChanged {
                 self.messages = merged
+                invalidateThreadInfo()
             }
             messagesSpaceId = space.id
+
+            // Shadow Step 3 pipeline: diff + immutable rows in background only.
+            let pipelineMessages = merged
+            let pipelineSpaceId = space.id
+            Task.detached(priority: .utility) { [feedPipeline] in
+                await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadMessages")
+            }
             PerfBeacon.end("Lenta", phase: "assign", detail: "changed=\(mergedChanged)")
+#if DEBUG
+            if ReactionDiagnosticsLogger.shared.isEnabled {
+                ReactionDiagnosticsLogger.shared.log(
+                    stage: "scroll_anchor",
+                    messageId: "",
+                    spaceId: space.id,
+                    createdTime: nil,
+                    loadedVia: nil,
+                    fields: [
+                        "event": "poll_assign",
+                        "changed": mergedChanged,
+                        "messagesCount": merged.count,
+                        "source": "poll_timer_5s",
+                    ]
+                )
+            }
+#endif
+            let sniffRequests = MediaDimensionSniff.requests(for: merged)
+            if !sniffRequests.isEmpty {
+                Task { await MediaDimensionSniffer.shared.enqueue(sniffRequests) }
+            }
+            let cachedCount = merged.count
             PerfBeacon.start("Lenta", phase: "cacheWrite")
-            MessageCache.shared.set(merged, forSpaceId: space.id)
-            PerfBeacon.end("Lenta", phase: "cacheWrite", detail: "count=\(merged.count)")
+            MessageCache.shared.set(merged, forSpaceId: space.id) {
+                PerfBeacon.end("Lenta", phase: "cacheWrite", detail: "count=\(cachedCount)")
+            }
 
         } catch {
             if messages.isEmpty {
@@ -1095,8 +1174,16 @@ class ChatViewModel: NSObject,ObservableObject {
                 .filter { seen.insert($0.id).inserted }
                 .map(messageWithCurrentReactions)
             messages.append(contentsOf: unique)
+            invalidateThreadInfo()
             messagesPageToken = page.nextPageToken
             hasMoreMessages = page.nextPageToken != nil
+
+            let pipelineMessages = messages
+            let pipelineSpaceId = space.id
+            Task.detached(priority: .utility) { [feedPipeline] in
+                await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadPrevious")
+            }
+
             await ArchiveStore.shared.merge(spaceId: space.id, spaceName: space.name, messages: messages)
             PerfBeacon.mark("Lenta", phase: "loadPrevious", detail: "added=\(unique.count), total=\(messages.count)")
         } catch {
@@ -1152,6 +1239,7 @@ class ChatViewModel: NSObject,ObservableObject {
     func clearData() {
         spaces = []
         messages = []
+        invalidateThreadInfo()
         selectedSpace = nil
         chatService = nil
         errorMessage = nil
@@ -1159,6 +1247,7 @@ class ChatViewModel: NSObject,ObservableObject {
         sentNotificationIds.removeAll()
         lastKnownIncoming.removeAll()
         threadReadMarks.removeAll()
+        invalidateThreadInfo()
         stopPolling()
         stopTokenRefreshTimer()
         stopBackgroundRefresh()
@@ -1499,6 +1588,7 @@ class ChatViewModel: NSObject,ObservableObject {
             if selectedSpace?.id == spaceId {
                 selectedSpace = nil
                 messages = []
+                invalidateThreadInfo()
                 currentSpaceMembers = []
             }
         } catch {
@@ -1532,6 +1622,7 @@ class ChatViewModel: NSObject,ObservableObject {
                 threadReplyTarget = nil
                 if let name = effectiveThreadName(for: threadTarget, spaceId: space.id), !name.isEmpty {
                     expandedThreadNames.insert(name)
+                    invalidateThreadInfo()
                     await loadThreadReplies(named: name)
                 }
             }
@@ -2275,6 +2366,17 @@ class ChatViewModel: NSObject,ObservableObject {
             updatedMessage = replies[index]
             foundInThreads += 1
         }
+        if foundInFeed || foundInThreads > 0 {
+            invalidateThreadInfo()
+        }
+
+        // Shadow pipeline: reaction changes must be reflected in diff.
+        if foundInFeed, let spaceId = selectedSpace?.id ?? messagesSpaceId {
+            let pipelineMessages = messages
+            Task.detached(priority: .utility) { [feedPipeline] in
+                await feedPipeline.ingest(spaceId: spaceId, messages: pipelineMessages, source: "reaction")
+            }
+        }
 
         let overwriteWithEmpty = !wasEmpty && normalized.isEmpty
         ReactionDiagnosticsLogger.shared.log(
@@ -2572,22 +2674,74 @@ class ChatViewModel: NSObject,ObservableObject {
         }
     }
 
+    /// Rebuilds the thread → replies index once per `threadInfoRevision`.
+    ///
+    /// Previously every feed row called `replies(inThreadNamed:)`, which
+    /// filtered the whole `messages` array, deduplicated it and sorted the
+    /// result. With ~280 rows on screen and a ~280-message feed that made a
+    /// single layout pass do ~80 000 comparisons plus allocations, so every
+    /// 5-second poll stalled the main thread. The same work is now done once
+    /// per feed/thread change and then served from this index.
+    private func ensureThreadRepliesIndex() {
+        guard cachedThreadInfoRevision != threadInfoRevision else { return }
+        cachedThreadInfoRevision = threadInfoRevision
+        unreadRepliesByThread.removeAll()
+
+        var grouped: [String: [Message]] = [:]
+        for message in messages where message.isThreadReply {
+            guard let name = message.threadName, !name.isEmpty else { continue }
+            grouped[name, default: []].append(message)
+        }
+        for (name, fetched) in threadReplies where !fetched.isEmpty {
+            grouped[name, default: []].append(contentsOf: fetched)
+        }
+
+        var index: [String: [Message]] = [:]
+        index.reserveCapacity(grouped.count)
+        for (name, merged) in grouped {
+            var seen = Set<String>()
+            index[name] = merged
+                .filter { seen.insert($0.id).inserted }
+                .sorted { $0.timestamp < $1.timestamp }
+        }
+        threadRepliesByThread = index
+    }
+
+    /// Replies of one thread, oldest first, served from the shared index.
+    private func repliesFromIndex(named name: String?) -> [Message] {
+        guard let name, !name.isEmpty else { return [] }
+        ensureThreadRepliesIndex()
+        return threadRepliesByThread[name] ?? []
+    }
+
+    /// Counts unread replies of one thread for a space. The result is cached
+    /// until the feed, thread state or read marks change, so a row does not hit
+    /// UserDefaults on every layout pass.
+    private func unreadCount(forThread name: String, spaceId: String) -> Int {
+        ensureThreadRepliesIndex()
+        let key = ThreadUnreadKey(spaceId: spaceId, threadName: name)
+        if let cached = unreadRepliesByThread[key] { return cached }
+
+        var count = 0
+        if let lastRead = threadLastReadTimestamp(spaceId: spaceId, threadName: name) {
+            for reply in (threadRepliesByThread[name] ?? [])
+            where !reply.isFromMe && reply.timestamp > lastRead {
+                count += 1
+            }
+        }
+        unreadRepliesByThread[key] = count
+        return count
+    }
+
     /// Replies of one thread, oldest first, merged from the main feed (they
     /// arrive there through ordinary polling) and from an explicit thread fetch.
     func replies(inThreadNamed name: String) -> [Message] {
-        guard !name.isEmpty else { return [] }
-        var seen = Set<String>()
-        let merged = messages.filter { $0.isThreadReply && $0.threadName == name }
-            + (threadReplies[name] ?? [])
-        return merged
-            .filter { seen.insert($0.id).inserted }
-            .sorted { $0.timestamp < $1.timestamp }
+        repliesFromIndex(named: name)
     }
 
     /// Number of replies already known for a thread; drives the "N replies" row.
     func replyCount(inThreadNamed name: String?) -> Int {
-        guard let name, !name.isEmpty else { return 0 }
-        return replies(inThreadNamed: name).count
+        repliesFromIndex(named: name).count
     }
 
     /// Whether the thread behind a message is currently expanded.
@@ -2637,9 +2791,11 @@ class ChatViewModel: NSObject,ObservableObject {
         }
         if expandedThreadNames.contains(name) {
             expandedThreadNames.remove(name)
+            invalidateThreadInfo()
             return
         }
         expandedThreadNames.insert(name)
+        invalidateThreadInfo()
         await loadThreadReplies(named: name)
     }
 
@@ -2653,7 +2809,11 @@ class ChatViewModel: NSObject,ObservableObject {
               let service = chatService,
               let space = selectedSpace else { return }
         loadingThreadNames.insert(name)
-        defer { loadingThreadNames.remove(name) }
+        invalidateThreadInfo()
+        defer {
+            loadingThreadNames.remove(name)
+            invalidateThreadInfo()
+        }
 
         var collected: [Message] = []
         var pageToken: String?
@@ -2698,6 +2858,7 @@ class ChatViewModel: NSObject,ObservableObject {
         var seen = Set<String>()
         merged = merged.filter { seen.insert($0.id).inserted }
         threadReplies[name] = merged.sorted { $0.timestamp < $1.timestamp }
+        invalidateThreadInfo()
         PerfBeacon.mark("Lenta", phase: "threadLoaded", detail: "replies=\(merged.count), pages=\(pages)")
     }
 
@@ -2713,6 +2874,7 @@ class ChatViewModel: NSObject,ObservableObject {
         if let name = message.threadName, !name.isEmpty {
             threadReplyTarget = .reply(threadName: name, rootMessageId: message.id)
             expandedThreadNames.insert(name)
+            invalidateThreadInfo()
         } else {
             // Only reachable for a message with no thread info at all (e.g. an
             // optimistic local echo), where a key is the best we can do.
@@ -2739,6 +2901,7 @@ class ChatViewModel: NSObject,ObservableObject {
         expandedThreadNames.removeAll()
         threadReplies.removeAll()
         loadingThreadNames.removeAll()
+        invalidateThreadInfo()
     }
 
     /// The current unread badge count for a space (drives the jump-to-unread button).

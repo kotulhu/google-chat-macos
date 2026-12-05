@@ -353,11 +353,10 @@ struct ContentView: View {
 /// The detail pane for a single chat: message list, attachment strip,
 /// mention autocomplete and the message input bar.
 struct ChatDetailView: View {
-    /// Id of the zero-height marker that closes the feed. Scrolling targets it
-    /// instead of a message row: rows are recycled and re-measured while images
-    /// and reactions stream in, so pinning one of them is what made the feed
-    /// jerk. The marker itself never moves.
-    private static let feedBottomID = "feed-bottom"
+    /// Id of the zero-height marker that closes the feed. While the reader is
+    /// following the newest messages the viewport is pinned to this sentinel
+    /// rather than to a live row (rows re-measure as images stream in).
+    private static let feedBottomID = FeedViewportAnchorController.bottomSentinelID
 
     let space: ChatSpace
     @ObservedObject var chatVM: ChatViewModel
@@ -365,6 +364,13 @@ struct ChatDetailView: View {
     @State private var newMessageText = ""
     @State private var selectedFiles: [URL] = []
     @State private var scrollProxy: ScrollViewProxy?
+    @State private var feedAnchor = FeedViewportAnchorController()
+    @StateObject private var feedScrollBridge = FeedScrollBridge()
+    @State private var pinFeedToBottom = true
+#if DEBUG
+    /// Mirrors the Debug-menu strategy switch so it applies without relaunch.
+    @AppStorage(FeedScrollMode.defaultsKey) private var feedScrollMode: String = FeedScrollMode.newRules.rawValue
+#endif
     @State private var mentionQuery: String?
     @State private var inputHeight: CGFloat = 36
     @StateObject private var windowObserver = WindowHeightObserver()
@@ -519,21 +525,75 @@ struct ChatDetailView: View {
                             threadExpander(for: message)
                         }
                         .id(message.id)
+                        .feedAnchorTarget(id: message.id)
                     }
                     Color.clear
                         .frame(height: 1)
                         .id(Self.feedBottomID)
+                        .feedAnchorTarget(id: Self.feedBottomID)
                 }
                 .padding()
+                .feedContentReporter()
+                .background(FeedScrollObserver(bridge: feedScrollBridge).frame(width: 0, height: 0))
             }
-            // Opening a chat lands on the newest message, and the feed keeps
-            // following the end while messages arrive — without ever pinning a
-            // particular row, which is what made the list jump while the reader
-            // was scrolling.
             .defaultScrollAnchor(.bottom)
-            .onAppear { scrollProxy = proxy }
+            .feedViewportReporter()
+            .coordinateSpace(name: FeedCoordinateSpace.name)
+            .onPreferenceChange(FeedLayoutKey.self) { snapshot in
+                feedAnchor.handle(snapshot, proxy: proxy)
+                let pinned = feedAnchor.isPinnedToBottom
+                if pinFeedToBottom != pinned {
+                    DispatchQueue.main.async {
+                        pinFeedToBottom = pinned
+                    }
+                }
+            }
+            .onChange(of: feedScrollBridge.state) { _ in
+                feedAnchor.updateVisibilityFromBridgeState()
+            }
+#if DEBUG
+            .onChange(of: feedScrollMode) { _ in
+                feedAnchor.updateMode(FeedScrollMode.current())
+            }
+#endif
+            .onAppear {
+                scrollProxy = proxy
+                feedAnchor.scrollBridge = feedScrollBridge
+#if DEBUG
+                if ReactionDiagnosticsLogger.shared.isEnabled {
+                    ReactionDiagnosticsLogger.shared.log(
+                        stage: "scroll_anchor",
+                        messageId: "",
+                        spaceId: space.id,
+                        createdTime: nil,
+                        loadedVia: nil,
+                        fields: [
+                            "event": "feed_opened",
+                            "layout": "ScrollView + LazyVStack + ScrollViewReader",
+                            "mode": FeedScrollMode.current().rawValue,
+                            "anchor": feedAnchor.anchorID,
+                            "isPinnedToBottom": feedAnchor.isPinnedToBottom,
+                            "messagesCount": chatVM.messages.count,
+                            "bottomSentinelID": FeedViewportAnchorController.bottomSentinelID,
+                            "bottomSlack": Double(FeedViewportAnchorController.bottomSlack),
+                            "driftThreshold": Double(FeedViewportAnchorController.driftThreshold),
+                        ]
+                    )
+                }
+#endif
+            }
             .onChange(of: chatVM.conversationMessages) { _ in
                 PerfBeacon.mark("Render", phase: "messagesChanged", detail: "count=\(chatVM.messages.count)")
+                if pinFeedToBottom {
+                    // New rules: never programmatic scroll during user scroll/inertia.
+                    if FeedScrollMode.current() == .newRules && feedScrollBridge.isUserOrInertialScrolling {
+                        return
+                    }
+                    // In new mode anchor controller handles bottom follow; keep this
+                    // legacy-compatible nudge only when pinned.
+                    feedAnchor.beginProgrammaticScroll()
+                    proxy.scrollTo(Self.feedBottomID, anchor: .bottom)
+                }
             }
         }
         .overlay(alignment: .bottomTrailing) {
@@ -708,6 +768,8 @@ struct ChatDetailView: View {
     /// Deliberately unanimated: the reader pressed a "go to the end" button and
     /// expects to be there at once.
     private func scrollToNewestMessage() {
+        pinFeedToBottom = true
+        feedAnchor.beginProgrammaticScroll()
         scrollProxy?.scrollTo(Self.feedBottomID, anchor: .bottom)
     }
 
@@ -766,10 +828,13 @@ struct ChatDetailView: View {
                 chatVM.messages.first { $0.id == quotedId }
             },
             onQuoteTap: { quotedId in
+                pinFeedToBottom = false
+                feedAnchor.beginProgrammaticScroll()
                 withAnimation(.easeInOut(duration: 0.25)) {
                     scrollProxy?.scrollTo(quotedId, anchor: .center)
                 }
             },
+            viewportVisibility: feedAnchor.visibility,
             nameResolver: chatVM.nameResolver,
             memberAvatarURLs: memberAvatars
         )
@@ -795,6 +860,7 @@ struct ChatDetailView: View {
                 // Keeps quote jumps and the scroll anchor working for replies,
                 // which sit outside the root's row id.
                 .id(reply.id)
+                .feedAnchorTarget(id: reply.id)
             }
             if chatVM.isThreadLoading(threadName) {
                 HStack(spacing: 6) {
@@ -1128,6 +1194,8 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
             quotedDraft = nil
             
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                pinFeedToBottom = true
+                feedAnchor.beginProgrammaticScroll()
                 scrollProxy?.scrollTo(Self.feedBottomID, anchor: .bottom)
             }
         }
