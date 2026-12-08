@@ -1154,14 +1154,21 @@ class GoogleChatService {
     }
 
     /// Returns the `ChatUser` objects of a space, including membership names.
-    func fetchSpaceMemberUsers(spaceId: String) async throws -> [ChatUser] {
-        print("📡 fetchSpaceMemberUsers for spaceId: \(spaceId)")
-        let url = URL(string: baseURL + "\(spaceId)/members")!
+    /// - Parameter showInvited: when true, includes INVITED memberships (needed for DM message-request detection).
+    func fetchSpaceMemberUsers(spaceId: String, showInvited: Bool = false) async throws -> [ChatUser] {
+        print("📡 fetchSpaceMemberUsers for spaceId: \(spaceId) showInvited=\(showInvited)")
+        var components = URLComponents(string: baseURL + "\(spaceId)/members")!
+        if showInvited {
+            components.queryItems = [URLQueryItem(name: "showInvited", value: "true")]
+        }
+        guard let url = components.url else {
+            throw NSError(domain: "GoogleChatMembers", code: -2, userInfo: [NSLocalizedDescriptionKey: "Bad members URL"])
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await authorizedData(for: request)
         try validateHTTPResponse(response, data: data, domain: "GoogleChatMembers")
         
         struct MembersResponse: Decodable {
@@ -1212,6 +1219,88 @@ class GoogleChatService {
         }
         let decoded = try JSONDecoder().decode(MembershipResponse.self, from: data)
         return decoded.name
+    }
+
+    // MARK: - Message request (DM INVITED) experiment
+
+    struct MembershipAcceptExperimentResult {
+        let method: String
+        let httpStatus: Int
+        let errorStatus: String?
+        let errorMessage: String?
+        let rawBody: String
+    }
+
+    /// DEBUG-only experiment: tries to accept a DM message request via API.
+    /// Never called automatically. Returns full API response for logging.
+    func tryAcceptMessageRequestViaCreate(spaceId: String, userId: String) async -> MembershipAcceptExperimentResult {
+        let url = URL(string: baseURL + "\(spaceId)/members")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = ["member": ["name": userId, "type": "HUMAN"]]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        do {
+            let (data, response) = try await authorizedData(for: request)
+            return Self.parseExperimentResult(method: "spaces.members.create(self)", data: data, response: response)
+        } catch {
+            return MembershipAcceptExperimentResult(
+                method: "spaces.members.create(self)",
+                httpStatus: -1,
+                errorStatus: "CLIENT_ERROR",
+                errorMessage: error.localizedDescription,
+                rawBody: ""
+            )
+        }
+    }
+
+    /// DEBUG-only experiment: tries to patch own membership state to JOINED.
+    /// Never called automatically.
+    func tryAcceptMessageRequestViaPatch(membershipName: String) async -> MembershipAcceptExperimentResult {
+        guard var components = URLComponents(string: baseURL + membershipName) else {
+            return MembershipAcceptExperimentResult(method: "spaces.members.patch(state=JOINED)", httpStatus: -1, errorStatus: "CLIENT_ERROR", errorMessage: "Bad membership name", rawBody: "")
+        }
+        components.queryItems = [URLQueryItem(name: "updateMask", value: "state")]
+        guard let url = components.url else {
+            return MembershipAcceptExperimentResult(method: "spaces.members.patch(state=JOINED)", httpStatus: -1, errorStatus: "CLIENT_ERROR", errorMessage: "Bad URL", rawBody: "")
+        }
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["state": "JOINED"])
+
+        do {
+            let (data, response) = try await authorizedData(for: request)
+            return Self.parseExperimentResult(method: "spaces.members.patch(state=JOINED)", data: data, response: response)
+        } catch {
+            return MembershipAcceptExperimentResult(
+                method: "spaces.members.patch(state=JOINED)",
+                httpStatus: -1,
+                errorStatus: "CLIENT_ERROR",
+                errorMessage: error.localizedDescription,
+                rawBody: ""
+            )
+        }
+    }
+
+    private static func parseExperimentResult(method: String, data: Data, response: URLResponse) -> MembershipAcceptExperimentResult {
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode ?? -1
+        let rawBody = String(data: data, encoding: .utf8) ?? "<non-utf8 \(data.count) bytes>"
+        var errorStatus: String?
+        var errorMessage: String?
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let err = obj["error"] as? [String: Any] {
+            errorStatus = err["status"] as? String
+            errorMessage = err["message"] as? String
+        }
+        return MembershipAcceptExperimentResult(
+            method: method,
+            httpStatus: httpStatus,
+            errorStatus: errorStatus,
+            errorMessage: errorMessage,
+            rawBody: String(rawBody.prefix(4000))
+        )
     }
 
     /// Deletes a membership by its resource name.

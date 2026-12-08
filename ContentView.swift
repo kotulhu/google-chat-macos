@@ -81,6 +81,14 @@ struct ContentView: View {
                                 print("⚠️ Could not write reactions report (diagnostics disabled?)")
                             }
                         }
+                        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                            Task { await chatVM.refreshSelectedMessageRequestState(reason: "foreground") }
+                        }
+                        #if DEBUG
+                        .onReceive(NotificationCenter.default.publisher(for: .debugTryAcceptMessageRequest)) { _ in
+                            Task { await chatVM.runDebugAcceptMessageRequestExperiment() }
+                        }
+                        #endif
                 }
             case .failed(let message):
                 authErrorView(message: message)
@@ -232,7 +240,12 @@ struct ContentView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(space.name)
                                         .font(.body)
-                                    if let lastMsg = space.lastMessage {
+                                    if space.isIncomingMessageRequest {
+                                        Text(L.str("message.request.list_badge"))
+                                            .font(.caption)
+                                            .foregroundColor(.blue)
+                                            .lineLimit(1)
+                                    } else if let lastMsg = space.lastMessage {
                                         Text(lastMsg)
                                             .font(.caption)
                                             .foregroundColor(.secondary)
@@ -738,6 +751,54 @@ struct ChatDetailView: View {
         formatter.dateFormat = L.isRussian ? "d MMM yyyy, HH:mm" : "MMM d, yyyy, HH:mm"
         return formatter.string(from: date)
     }
+
+    /// Blue banner shown instead of composer when current user is INVITED in a DM.
+    private var messageRequestActionBanner: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L.str("message.request.title"))
+                        .font(.headline)
+                        .foregroundColor(.white)
+                    Text(L.str("message.request.body", chatVM.messageRequestDisplayName(for: space)))
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.95))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                VStack(alignment: .trailing, spacing: 8) {
+                    Text(L.str("message.request.hint"))
+                        .font(.caption)
+                        .foregroundColor(.white.opacity(0.9))
+                        .multilineTextAlignment(.trailing)
+                        .frame(maxWidth: 280, alignment: .trailing)
+                    HStack(spacing: 12) {
+                        Button(L.str("message.request.block")) {
+                            chatVM.openMessageRequestInWeb(spaceId: space.id)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+
+                        Button(L.str("message.request.accept")) {
+                            chatVM.openMessageRequestInWeb(spaceId: space.id)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.white)
+                        .foregroundStyle(Color(red: 0.11, green: 0.37, blue: 0.78))
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(Color(red: 0.11, green: 0.37, blue: 0.78))
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .padding(.horizontal)
+        .padding(.vertical, 10)
+        .overlay(Divider(), alignment: .top)
+    }
+
     private var jumpToNewestButton: some View {
         let unread = chatVM.unreadCount(for: space.id)
         return Button {
@@ -1041,7 +1102,9 @@ struct ChatDetailView: View {
     /// The bottom bar: message edit mode or the composer with attachments.
     private var composerBar: some View {
         Group {
-            if let msg = editingMessage {
+            if chatVM.selectedSpaceIsIncomingMessageRequest {
+                messageRequestActionBanner
+            } else if let msg = editingMessage {
                 HStack {
                     TextField(L.str("edit.placeholder"), text: $editingText)
                         .textFieldStyle(.roundedBorder)
@@ -1124,7 +1187,7 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
                     Button(L.str(scheduleSendLater ? "schedule.confirm" : "send")) {
                         sendInputMessage()
                     }
-                    .disabled(newMessageText.isEmpty && selectedFiles.isEmpty && quotedDraft == nil)
+                    .disabled(chatVM.selectedSpaceIsRequestPending || (newMessageText.isEmpty && selectedFiles.isEmpty && quotedDraft == nil))
                     .buttonStyle(.borderedProminent)
                 }
             }
@@ -1150,6 +1213,7 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
         let text = newMessageText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !selectedFiles.isEmpty || quotedDraft != nil else { return }
         guard !chatVM.isSending else { return }
+        guard !chatVM.selectedSpaceIsIncomingMessageRequest && !chatVM.selectedSpaceIsRequestPending else { return }
         let quoteId = quotedDraft?.id
         let quoteLastUpdateTime = quotedDraft?.lastUpdateTime
         let threadTarget = chatVM.threadReplyTarget

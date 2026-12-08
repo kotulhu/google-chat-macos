@@ -1362,15 +1362,29 @@ class ChatViewModel: NSObject,ObservableObject {
     }
 
     /// Loads the members of a space (cached after the first call) and populates
+    /// Cache of DM message-request state per space (current user INVITED / JOINED / etc).
+    private var messageRequestStateCache: [String: MessageRequestState] = [:]
+    /// Own membership resource name per space (used by Debug API-accept experiment).
+    private var myMembershipNameBySpace: [String: String] = [:]
+
+    enum MessageRequestState: String {
+        case unknown
+        case invited      // current user is INVITED (incoming message request)
+        case joined       // current user is JOINED
+        case notInvited   // explicit state other than INVITED/JOINED
+    }
+
     /// the shared known-people cache for search.
     func loadMembers(for spaceId: String) async {
         let members: [ChatUser]
-        if let cached = memberCache[spaceId] {
+        let isDM = spaces.first(where: { $0.id == spaceId })?.type == .direct
+        if let cached = memberCache[spaceId], !isDM {
             members = cached
         } else {
             guard let service = chatService else { return }
             do {
-                let fetched = try await service.fetchSpaceMemberUsers(spaceId: spaceId)
+                // DM message-request detection requires showInvited=true.
+                let fetched = try await service.fetchSpaceMemberUsers(spaceId: spaceId, showInvited: isDM)
                 await nameResolver.resolve(userIds: Set(fetched.map { $0.id }))
                 let enriched = await enrichUsersWithEmails(fetched)
                 let enrichedMembers = applyResolvedProfiles(enriched)
@@ -1394,6 +1408,9 @@ class ChatViewModel: NSObject,ObservableObject {
             let other = members.first(where: { $0.id != currentUserId })
             spaces[idx].isRequestPending = (other?.membershipState == "INVITED")
         }
+        if isDM {
+            applyMessageRequestState(from: members, spaceId: spaceId, reason: "loadMembers")
+        }
         if selectedSpace?.id == spaceId {
             currentSpaceMembers = members
         }
@@ -1405,6 +1422,189 @@ class ChatViewModel: NSObject,ObservableObject {
         guard let id = selectedSpace?.id else { return false }
         return spaces.first(where: { $0.id == id })?.isRequestPending ?? false
     }
+
+    /// Incoming message request: current user is INVITED in selected DM.
+    var selectedSpaceIsIncomingMessageRequest: Bool {
+        guard let id = selectedSpace?.id else { return false }
+        return messageRequestStateCache[id] == .invited
+    }
+
+    /// Display name for the other person in a DM request banner.
+    func messageRequestDisplayName(for space: ChatSpace) -> String {
+        let spaceId = space.id
+        if let members = memberCache[spaceId],
+           let other = members.first(where: { $0.id != currentUserId }) {
+            if let name = other.displayName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return name
+            }
+            if let email = other.email, !email.isEmpty { return email }
+        }
+        let trimmed = space.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        return L.str("message.request.unknown_user")
+    }
+
+    /// Re-checks DM membership state from API (showInvited=true). Caches result per space.
+    func refreshMessageRequestState(for spaceId: String, reason: String) async {
+        guard let space = spaces.first(where: { $0.id == spaceId }), space.type == .direct else { return }
+        guard let service = chatService else { return }
+        do {
+            let members = try await service.fetchSpaceMemberUsers(spaceId: spaceId, showInvited: true)
+            memberCache[spaceId] = applyResolvedProfiles(await enrichUsersWithEmails(members))
+            // Keep raw members for state detection (state is on raw member objects).
+            applyMessageRequestState(from: members, spaceId: spaceId, reason: reason)
+            if selectedSpace?.id == spaceId {
+                currentSpaceMembers = memberCache[spaceId] ?? []
+            }
+        } catch {
+            print("⚠️ [MessageRequest] state check failed space=\(spaceId) reason=\(reason) error=\(error.localizedDescription)")
+        }
+    }
+
+    private func applyMessageRequestState(from members: [ChatUser], spaceId: String, reason: String) {
+        guard let me = members.first(where: { $0.id == currentUserId }) else {
+            // Do not guess: if our own membership is not present, keep unknown.
+            print("ℹ️ [MessageRequest] no self membership found space=\(spaceId) reason=\(reason) currentUserKnown=\(!currentUserId.isEmpty)")
+            return
+        }
+        if let membershipName = me.membershipName {
+            myMembershipNameBySpace[spaceId] = membershipName
+        }
+        let rawState = (me.membershipState ?? "UNKNOWN").uppercased()
+        let state: MessageRequestState
+        switch rawState {
+        case "INVITED": state = .invited
+        case "JOINED": state = .joined
+        default: state = .notInvited
+        }
+        let previous = messageRequestStateCache[spaceId]
+        messageRequestStateCache[spaceId] = state
+        if let idx = spaces.firstIndex(where: { $0.id == spaceId }) {
+            spaces[idx].isIncomingMessageRequest = (state == .invited)
+        }
+        print("ℹ️ [MessageRequest] state=\(rawState) mapped=\(state.rawValue) previous=\(previous?.rawValue ?? "nil") reason=\(reason) space=\(spaceId)")
+    }
+
+    /// Recheck selected DM request state (used on foreground return / web-accept return).
+    func refreshSelectedMessageRequestState(reason: String) async {
+        guard let space = selectedSpace, space.type == .direct else { return }
+        await refreshMessageRequestState(for: space.id, reason: reason)
+    }
+
+    /// URL for opening this DM in official Google Chat web.
+    func webChatURL(for spaceId: String) -> URL? {
+        let shortId = spaceId.replacingOccurrences(of: "spaces/", with: "")
+        guard !shortId.isEmpty else { return nil }
+        // Format requested by task: https://chat.google.com/dm/<space id>
+        // (uses short space id without "spaces/" prefix; verify in practice).
+        return URL(string: "https://chat.google.com/dm/\(shortId)")
+    }
+
+    /// Opens the DM in web browser for manual accept/block.
+    func openMessageRequestInWeb(spaceId: String) {
+        guard let url = webChatURL(for: spaceId) else { return }
+        print("ℹ️ [MessageRequest] open_web url=\(url.absoluteString) space=\(spaceId)")
+        NSWorkspace.shared.open(url)
+    }
+
+#if DEBUG
+    /// Debug-only explicit experiment. Never called automatically.
+    func runDebugAcceptMessageRequestExperiment() async {
+        guard let space = selectedSpace, space.type == .direct else {
+            showDebugAlert(title: "Message request experiment", message: "Open a DM chat first.")
+            return
+        }
+        let state = messageRequestStateCache[space.id]?.rawValue ?? "unknown"
+        let confirmed = confirmDebugAction(
+            title: "Try accept message request via API?",
+            message: "This will send real API request(s) for the selected DM.\nSpace: \(space.id)\nCached state: \(state)\nNo automatic retry.\n\nProceed only if you intend to test this space.",
+            confirmTitle: "Run experiment"
+        )
+        guard confirmed else {
+            print("🧪 [MessageRequest][Experiment] cancelled by user space=\(space.id)")
+            return
+        }
+        let result = await debugTryAcceptMessageRequestViaAPI(spaceId: space.id)
+        writeMessageRequestExperimentResult(spaceId: space.id, state: state, result: result)
+        showDebugAlert(title: "Message request experiment result", message: result)
+    }
+
+    /// Debug-only explicit experiment. Never called automatically.
+    func debugTryAcceptMessageRequestViaAPI(spaceId: String) async -> String {
+        guard let service = chatService else { return "No chat service" }
+        guard !currentUserId.isEmpty else { return "No current user id" }
+        var lines: [String] = []
+        let startedAt = ISO8601DateFormatter().string(from: Date())
+        print("🧪 [MessageRequest][Experiment] start space=\(spaceId) at=\(startedAt)")
+
+        let createResult = await service.tryAcceptMessageRequestViaCreate(spaceId: spaceId, userId: currentUserId)
+        logExperimentResult(createResult, spaceId: spaceId)
+        lines.append(formatExperimentResult(createResult))
+
+        if let membershipName = myMembershipNameBySpace[spaceId] {
+            let patchResult = await service.tryAcceptMessageRequestViaPatch(membershipName: membershipName)
+            logExperimentResult(patchResult, spaceId: spaceId)
+            lines.append(formatExperimentResult(patchResult))
+        } else {
+            lines.append("patch: skipped (no own membership name cached)")
+            print("🧪 [MessageRequest][Experiment] patch skipped: no own membership name")
+        }
+
+        await refreshMessageRequestState(for: spaceId, reason: "after_api_experiment")
+        return lines.joined(separator: "\n---\n")
+    }
+
+    private func logExperimentResult(_ r: GoogleChatService.MembershipAcceptExperimentResult, spaceId: String) {
+        print("🧪 [MessageRequest][Experiment] space=\(spaceId) method=\(r.method) httpStatus=\(r.httpStatus) error.status=\(r.errorStatus ?? "nil") error.message=\(r.errorMessage ?? "nil") body=\(r.rawBody)")
+    }
+
+    private func formatExperimentResult(_ r: GoogleChatService.MembershipAcceptExperimentResult) -> String {
+        "method=\(r.method)\nhttpStatus=\(r.httpStatus)\nerror.status=\(r.errorStatus ?? "nil")\nerror.message=\(r.errorMessage ?? "nil")\nbody=\(r.rawBody)"
+    }
+
+    private func confirmDebugAction(title: String, message: String, confirmTitle: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: confirmTitle)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func showDebugAlert(title: String, message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    private func writeMessageRequestExperimentResult(spaceId: String, state: String, result: String) {
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let entry = """
+
+        ## Experiment run \(ts)
+        - space: \(spaceId)
+        - cached_state_before: \(state)
+        - result:
+        ```
+        \(result)
+        ```
+        """
+        let dir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/GogolChat")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("message_request_experiment.md")
+        if let existing = try? String(contentsOf: file, encoding: .utf8) {
+            try? (existing + entry).write(to: file, atomically: true, encoding: .utf8)
+        } else {
+            let header = "# Message Request API Experiment Log\n"
+            try? (header + entry).write(to: file, atomically: true, encoding: .utf8)
+        }
+        print("🧪 [MessageRequest][Experiment] saved to \(file.path)")
+    }
+#endif
 
     /// Merges People-API-resolved names, photos and e-mails into member cards.
     private func applyResolvedProfiles(_ users: [ChatUser]) -> [ChatUser] {
@@ -1421,7 +1621,8 @@ class ChatViewModel: NSObject,ObservableObject {
                 email: user.email ?? resolvedEmail,
                 displayName: resolvedName ?? user.displayName,
                 avatarURL: resolvedURL ?? user.avatarURL,
-                membershipName: user.membershipName
+                membershipName: user.membershipName,
+                membershipState: user.membershipState
             )
         }
     }

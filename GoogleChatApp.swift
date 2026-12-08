@@ -5,6 +5,7 @@ import AppKit
 /// Posted when the user chooses the Debug → Dump reactions report menu item.
 extension Notification.Name {
     static let dumpReactionsReport = Notification.Name("dumpReactionsReport")
+    static let debugTryAcceptMessageRequest = Notification.Name("debugTryAcceptMessageRequest")
 }
 
 @main
@@ -54,6 +55,11 @@ struct ChatSandboxApp: App {
                     NotificationCenter.default.post(name: .dumpReactionsReport, object: nil)
                 }
                 .keyboardShortcut("r", modifiers: [.command, .option])
+
+                Divider()
+                Button("Try accept message request via API…") {
+                    NotificationCenter.default.post(name: .debugTryAcceptMessageRequest, object: nil)
+                }
 
                 Divider()
                 Text("Scroll strategy (feedScrollMode)")
