@@ -17,10 +17,10 @@ struct ChatSandboxApp: App {
     @AppStorage("feedScrollMode") private var feedScrollMode: String = FeedScrollMode.newRules.rawValue
 #endif
     
-    /// The application entry point: owns the window group, the settings scene
+    /// The application entry point: owns a single main window, the settings scene
     /// and the app menu commands (About / Settings).
     var body: some Scene {
-        WindowGroup {
+        Window("Google Chat", id: "main") {
             ContentView()
                 .environmentObject(authManager)
                 .onOpenURL { url in
@@ -38,6 +38,8 @@ struct ChatSandboxApp: App {
         .windowStyle(.titleBar)
         .windowResizability(.contentSize)
         .commands {
+            // Block creating additional windows (File > New Window).
+            CommandGroup(replacing: .newItem) { }
             CommandGroup(replacing: .appInfo) {
                 Button(L.str("about")) {
                     showAbout = true

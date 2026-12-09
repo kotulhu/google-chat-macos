@@ -12,6 +12,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// handler and the notification authorization. Also swaps the window close
     /// button to minimize instead of quitting.
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Prevent launching a second app instance; activate the existing one instead.
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { !$0.isEqual(NSRunningApplication.current) }
+            if let existing = others.first {
+                print("⚠️ Another instance is already running; activating it and terminating this one.")
+                existing.activate(options: [.activateAllWindows])
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         print("✅ AppDelegate: applicationDidFinishLaunching")
         
         let appleEventManager = NSAppleEventManager.shared()
