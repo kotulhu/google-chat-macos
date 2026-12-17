@@ -121,9 +121,11 @@ class ChatViewModel: NSObject,ObservableObject {
         await self?.loadReactions(for: messageId, force: true)
     }
 
+#if DEBUG
     /// Shadow feed diff pipeline (Step 3): computes diff/rows in background,
     /// logs #if DEBUG summary, never drives the live feed/scroll.
     private let feedPipeline = FeedPipeline()
+#endif
 
     // MARK: - Reaction load state machine & queue
 
@@ -184,13 +186,27 @@ class ChatViewModel: NSObject,ObservableObject {
             hasAttachments: hasAttachments,
             isOwnMessage: isOwnMessage
         )
-        reactionDiag[messageId] = entry
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            if reactionDiag.count >= 500 {
+                reactionDiag.removeAll(keepingCapacity: true)
+            }
+            reactionDiag[messageId] = entry
+        }
         return entry
+    }
+
+    private func updateDiagEntry(_ entry: ReactionDiagEntry) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
+        if reactionDiag.count >= 500, reactionDiag[entry.messageId] == nil {
+            reactionDiag.removeAll(keepingCapacity: true)
+        }
+        reactionDiag[entry.messageId] = entry
     }
 
     /// Log a decision checkpoint (whether reactions should be loaded for a message).
     private func logDecision(entry: ReactionDiagEntry, decision: String, reason: String?,
                            messageAgeSeconds: Int?) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "decision",
             messageId: entry.messageId,
@@ -210,12 +226,13 @@ class ChatViewModel: NSObject,ObservableObject {
         mutable.decision = decision
         mutable.skipReason = reason
         mutable.messageAgeSeconds = messageAgeSeconds
-        reactionDiag[entry.messageId] = mutable
+        updateDiagEntry(mutable)
     }
 
     /// Log a summary checkpoint (emojiReactionSummaries from message payload).
     private func logSummary(entry: ReactionDiagEntry, summaryPresent: Bool,
                             summaries: [[String: Any]]?) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "summary",
             messageId: entry.messageId,
@@ -231,13 +248,14 @@ class ChatViewModel: NSObject,ObservableObject {
         var mutable = entry
         mutable.summaryPresent = summaryPresent
         mutable.summaryCount = summaries?.count ?? 0
-        reactionDiag[entry.messageId] = mutable
+        updateDiagEntry(mutable)
     }
 
     /// Log an API checkpoint (reactions.list request/response).
     private func logAPI(entry: ReactionDiagEntry, httpStatus: Int?, durationMs: Int,
                         elementCount: Int, hasNextPageToken: Bool,
                         errorCode: Int?, errorStatus: String?, retryAfter: Int?) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "api",
             messageId: entry.messageId,
@@ -260,13 +278,14 @@ class ChatViewModel: NSObject,ObservableObject {
         mutable.apiLastElementCount = elementCount
         mutable.apiLastErrorCode = errorCode
         mutable.apiLastErrorStatus = errorStatus
-        reactionDiag[entry.messageId] = mutable
+        updateDiagEntry(mutable)
     }
 
     /// Log a parse checkpoint (individual reaction element parsing).
     private func logParse(entry: ReactionDiagEntry, itemIndex: Int, emojiType: String,
                           parseResult: String, failReason: String?, userIdShort: String?,
                           dropped: Bool, dropReason: String?) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "parse",
             messageId: entry.messageId,
@@ -286,13 +305,14 @@ class ChatViewModel: NSObject,ObservableObject {
         if dropped {
             var mutable = entry
             mutable.parseDroppedCount += 1
-            reactionDiag[entry.messageId] = mutable
+            updateDiagEntry(mutable)
         }
     }
 
     /// Log a merge checkpoint (reactions applied to message model).
     private func logMerge(entry: ReactionDiagEntry, action: String, countBefore: Int,
                           countAfter: Int, overwriteWithEmpty: Bool, source: String) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "merge",
             messageId: entry.messageId,
@@ -310,12 +330,13 @@ class ChatViewModel: NSObject,ObservableObject {
         var mutable = entry
         mutable.fetchedCount = countAfter
         mutable.mergeOverwriteWithEmpty = overwriteWithEmpty
-        reactionDiag[entry.messageId] = mutable
+        updateDiagEntry(mutable)
     }
 
     /// Log a UI checkpoint (reactions shown in the bubble view).
     private func logUI(entry: ReactionDiagEntry, modelCount: Int, displayedCount: Int,
                        mismatch: Bool) {
+        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
         ReactionDiagnosticsLogger.shared.log(
             stage: "ui",
             messageId: entry.messageId,
@@ -331,7 +352,7 @@ class ChatViewModel: NSObject,ObservableObject {
         var mutable = entry
         mutable.displayedCount = displayedCount
         mutable.uiMismatch = mismatch
-        reactionDiag[entry.messageId] = mutable
+        updateDiagEntry(mutable)
     }
 
     #if DEBUG
@@ -605,6 +626,16 @@ class ChatViewModel: NSObject,ObservableObject {
             )
         }
         reactionLoadQueue.removeAll { _ in true }
+        if reactionCache.count > 1000 {
+            reactionCache.removeAll(keepingCapacity: true)
+        }
+        if reactionLoadState.count > 1000 {
+            reactionLoadState.removeAll(keepingCapacity: true)
+            reactionRetryAttempts.removeAll(keepingCapacity: true)
+        }
+        if sentNotificationIds.count > 1000 {
+            sentNotificationIds.removeAll(keepingCapacity: true)
+        }
         print("🛑 Polling stopped  reactions-viewport=stopped")
     }
     

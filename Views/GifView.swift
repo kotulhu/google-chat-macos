@@ -94,8 +94,15 @@ struct GifView: View {
             flushPendingPixelSizeIfAllowed()
         }
         // Загрузка НЕ привязана к жизненному циклу строки: GifLoader создаёт
-        // detached-задачу, уход из viewport её не отменяет.
-        .task {
+        // detached-задачу, уход из viewport её не отменяет. При уходе из
+        // viewport освобождаем декодированный NSImage, чтобы не держать кадры в памяти.
+        .task(id: isVisible) {
+            guard isVisible else {
+                image = nil
+                return
+            }
+            guard image == nil else { return }
+            loadError = false
             let data = await GifLoader.shared.load(
                 messageId: source.messageId,
                 url: source.url,

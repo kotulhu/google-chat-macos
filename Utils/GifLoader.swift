@@ -25,13 +25,14 @@ actor GifLoader {
     private var inflight: [String: Task<Data?, Never>] = [:]
     /// Состояния по ключу.
     private var states: [String: LoadState] = [:]
+    private var lastDiskCleanupAt: Date = .distantPast
 
     private init() {
         let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
         diskCacheDir = caches.appendingPathComponent("GogolChat/gifs", isDirectory: true)
         try? fileManager.createDirectory(at: diskCacheDir, withIntermediateDirectories: true)
-        memoryCache.countLimit = 50
-        memoryCache.totalCostLimit = 50 * 1024 * 1024 // 50 МБ в памяти
+        memoryCache.countLimit = 25
+        memoryCache.totalCostLimit = 25 * 1024 * 1024 // 25 МБ в памяти
     }
 
     /// Ключ для дедупликации.
@@ -121,10 +122,17 @@ actor GifLoader {
     }
 
     private func setLoaded(key: String, data: Data, url: URL) {
+        if states.count > 500 {
+            states.removeAll(keepingCapacity: true)
+        }
         states[key] = .loaded
         try? data.write(to: diskPath(for: key))
         memoryCache.setObject(data as NSData, forKey: url as NSURL, cost: data.count)
-        enforceDiskLimit()
+        let now = Date()
+        if now.timeIntervalSince(lastDiskCleanupAt) >= 30 {
+            lastDiskCleanupAt = now
+            enforceDiskLimit()
+        }
     }
 
     private func setFailed(key: String, attempts: Int) {

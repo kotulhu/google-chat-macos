@@ -1,5 +1,16 @@
 import AppKit
 import CryptoKit
+import ImageIO
+
+private final class AvatarCacheEntry: NSObject {
+    let image: NSImage
+    let date: Date
+
+    init(image: NSImage, date: Date) {
+        self.image = image
+        self.date = date
+    }
+}
 
 /// Memory + disk cache for user avatar images, keyed by the photo URL.
 ///
@@ -12,9 +23,16 @@ actor AvatarCache {
 
     /// How long a downloaded avatar stays valid.
     private let ttl: TimeInterval = 24 * 60 * 60
+    /// Max pixel dimension for cached avatar thumbnails (covers 20-40 pt @2x).
+    private static let maxAvatarPixelSize = 80
 
     private let diskDirectory: URL
-    private var memory: [String: (image: NSImage, date: Date)] = [:]
+    private let memoryCache: NSCache<NSString, AvatarCacheEntry> = {
+        let cache = NSCache<NSString, AvatarCacheEntry>()
+        cache.countLimit = 200
+        cache.totalCostLimit = 20 * 1024 * 1024
+        return cache
+    }()
     private var inflight: [String: Task<NSImage?, Never>] = [:]
 
     private init() {
@@ -29,7 +47,8 @@ actor AvatarCache {
     func image(for url: URL, accessToken: String?) async -> NSImage? {
         let key = Self.key(for: url)
 
-        if let entry = memory[key], Date().timeIntervalSince(entry.date) < ttl {
+        if let entry = memoryCache.object(forKey: key as NSString),
+           Date().timeIntervalSince(entry.date) < ttl {
             return entry.image
         }
 
@@ -51,18 +70,24 @@ actor AvatarCache {
 
     private func load(url: URL, key: String, accessToken: String?) async -> NSImage? {
         if let disk = loadFreshFromDisk(key: key) {
-            memory[key] = (disk, Date())
+            storeInMemory(disk, forKey: key)
             return disk
         }
 
         guard let data = await download(url: url, accessToken: accessToken),
-              let image = NSImage(data: data) else {
+              let image = Self.decodeThumbnail(from: data) else {
             return nil
         }
 
         try? data.write(to: diskURL(forKey: key), options: .atomic)
-        memory[key] = (image, Date())
+        storeInMemory(image, forKey: key)
         return image
+    }
+
+    private func storeInMemory(_ image: NSImage, forKey key: String) {
+        let pixelCost = Int(image.size.width * image.size.height * 4)
+        let entry = AvatarCacheEntry(image: image, date: Date())
+        memoryCache.setObject(entry, forKey: key as NSString, cost: max(pixelCost, 1))
     }
 
     private func loadFreshFromDisk(key: String) -> NSImage? {
@@ -71,10 +96,27 @@ actor AvatarCache {
               let modified = attrs[.modificationDate] as? Date,
               Date().timeIntervalSince(modified) < ttl,
               let data = try? Data(contentsOf: fileURL),
-              let image = NSImage(data: data) else {
+              let image = Self.decodeThumbnail(from: data) else {
             return nil
         }
         return image
+    }
+
+    private static func decodeThumbnail(from data: Data) -> NSImage? {
+        let options: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, options as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxAvatarPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
     /// Downloads the avatar without auth first (public Google photo URLs), then

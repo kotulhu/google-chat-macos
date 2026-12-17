@@ -50,6 +50,8 @@ actor ArchiveStore {
     private let decoder: JSONDecoder
 
     private var spaces: [String: SpaceArchive] = [:]
+    private var recentSpaceIDs: [String] = []
+    private static let maxCachedSpacesInMemory = 2
     private var summaryByID: [String: SpaceArchiveSummary] = [:]
     private var mediaEntries: [String: MediaEntry] = [:]
     private var dirtySpaceIDs: Set<String> = []
@@ -103,6 +105,7 @@ actor ArchiveStore {
         archive.messages = merged.sorted { ($0.timestamp, $0.id) > ($1.timestamp, $1.id) }
         archive.updatedAt = Date()
         spaces[spaceId] = archive
+        touchSpace(spaceId)
         summaryByID[spaceId] = SpaceArchiveSummary(
             spaceId: spaceId,
             spaceName: spaceName,
@@ -235,6 +238,7 @@ actor ArchiveStore {
 
     private func loadSpace(_ spaceId: String) -> SpaceArchive? {
         if let cached = spaces[spaceId] {
+            touchSpace(spaceId)
             return cached
         }
         let file = spacesDir.appendingPathComponent(Self.fileName(for: spaceId))
@@ -243,7 +247,22 @@ actor ArchiveStore {
             return nil
         }
         spaces[spaceId] = archive
+        touchSpace(spaceId)
+        evictOldSpacesIfNeeded()
         return archive
+    }
+
+    private func touchSpace(_ spaceId: String) {
+        recentSpaceIDs.removeAll { $0 == spaceId }
+        recentSpaceIDs.append(spaceId)
+    }
+
+    private func evictOldSpacesIfNeeded() {
+        while spaces.count > Self.maxCachedSpacesInMemory,
+              let oldest = recentSpaceIDs.first(where: { !dirtySpaceIDs.contains($0) && $0 != recentSpaceIDs.last }) {
+            spaces.removeValue(forKey: oldest)
+            recentSpaceIDs.removeAll { $0 == oldest }
+        }
     }
 
     private func scheduleFlush() {
@@ -280,6 +299,7 @@ actor ArchiveStore {
             wroteSpaces = true
         }
         dirtySpaceIDs.removeAll()
+        evictOldSpacesIfNeeded()
         if wroteSpaces, let data = try? encoder.encode(Array(summaryByID.values)) {
             try? data.write(to: rootDir.appendingPathComponent("index.json"), options: [.atomic])
         }
