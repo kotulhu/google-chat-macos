@@ -812,7 +812,7 @@ class ChatViewModel: NSObject,ObservableObject {
 
         seedThreadReadBaselines(from: messages, spaceId: spaceId)
 
-        if let newest = messages.first {
+        if let newest = messages.first, spaces[index].lastMessageTimestamp != newest.timestamp {
             spaces[index].lastMessageTimestamp = newest.timestamp
         }
 
@@ -833,7 +833,9 @@ class ChatViewModel: NSObject,ObservableObject {
         if isArrival {
             count = max(count, 1)
         }
-        spaces[index].unreadCount = count
+        if spaces[index].unreadCount != count {
+            spaces[index].unreadCount = count
+        }
 
         if let newestIncoming = messages.first(where: { !$0.isFromMe }) {
             lastKnownIncoming[spaceId] = max(previous ?? .distantPast, newestIncoming.timestamp)
@@ -885,7 +887,10 @@ class ChatViewModel: NSObject,ObservableObject {
 
         let generation = (messageLoadGeneration[space.id] ?? 0) + 1
         messageLoadGeneration[space.id] = generation
-        isLoading = true
+        let isSameSpaceFeed = messagesSpaceId == space.id && !messages.isEmpty
+        if !isSameSpaceFeed {
+            isLoading = true
+        }
 #if DEBUG
         if ReactionDiagnosticsLogger.shared.isEnabled {
             ReactionDiagnosticsLogger.shared.log(
@@ -904,7 +909,7 @@ class ChatViewModel: NSObject,ObservableObject {
         }
 #endif
         defer {
-            if messageLoadGeneration[space.id] == generation {
+            if messageLoadGeneration[space.id] == generation, isLoading {
                 isLoading = false
             }
         }
@@ -914,11 +919,14 @@ class ChatViewModel: NSObject,ObservableObject {
         // since the previous poll. It is only safe to hydrate the feed from it
         // when the live feed for this space is not loaded yet (app launch or a
         // space switch); a normal poll keeps the in-memory messages.
-        let isSameSpaceFeed = messagesSpaceId == space.id && !messages.isEmpty
         if !isSameSpaceFeed {
             PerfBeacon.start("Lenta", phase: "cacheRead")
-            cachedMessages = MessageCache.shared.get(spaceId: space.id)
+            cachedMessages = await MessageCache.shared.getAsync(spaceId: space.id)
             PerfBeacon.end("Lenta", phase: "cacheRead", detail: "count=\(cachedMessages?.count ?? 0)")
+            guard messageLoadGeneration[space.id] == generation,
+                  selectedSpace?.id == space.id else {
+                return
+            }
             if let cachedMessages, !cachedMessages.isEmpty {
                 for message in cachedMessages where !message.reactions.isEmpty {
                     // Never let an older disk copy replace a newer in-memory
@@ -936,12 +944,14 @@ class ChatViewModel: NSObject,ObservableObject {
             invalidateThreadInfo()
             messagesSpaceId = space.id
 
+#if DEBUG
             // Shadow baseline for this space (cache snapshot).
             let cachePipelineMessages = self.messages
             let cachePipelineSpaceId = space.id
             Task.detached(priority: .utility) { [feedPipeline] in
                 await feedPipeline.ingest(spaceId: cachePipelineSpaceId, messages: cachePipelineMessages, source: "cache")
             }
+#endif
         }
 
         do {
@@ -953,11 +963,18 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             let fetchedMessages = page.messages
             messagesPageToken = page.nextPageToken
-            hasMoreMessages = page.nextPageToken != nil
-            isLoadingPreviousMessages = false
+            let nextHasMore = page.nextPageToken != nil
+            if hasMoreMessages != nextHasMore {
+                hasMoreMessages = nextHasMore
+            }
+            if isLoadingPreviousMessages {
+                isLoadingPreviousMessages = false
+            }
             MessageHistoryStore.shared.upsertMessages(page.history)
             PerfBeacon.end("Lenta", phase: "fetch", detail: "count=\(fetchedMessages.count)")
-            accessToken = service.currentAccessToken
+            if accessToken != service.currentAccessToken {
+                accessToken = service.currentAccessToken
+            }
 
             #if DEBUG
             for msg in fetchedMessages {
@@ -965,7 +982,7 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             #endif
 
-            if space.type == .direct {
+            if space.type == .direct && (!isSameSpaceFeed || directChatUserMapping[space.id] == nil) {
                 await refreshDirectChatMappingAndName(for: space)
             }
 
@@ -984,11 +1001,16 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             PerfBeacon.end("Lenta", phase: "buildNames", detail: "count=\(messagesWithNames.count)")
 
-            // Merge now and again right before assigning: a reaction load may
-            // finish during `syncIncomingState`, and that newer state must be
-            // the one that survives.
-            let preview = mergeFetchedMessages(messagesWithNames, into: self.messages)
-            let changed = self.messages != preview
+            // Merge now (only if we need notification status) and again right
+            // before assigning: a reaction load may finish during `syncIncomingState`,
+            // and that newer state must be the one that survives.
+            let changed: Bool
+            if lastLoadedSpaceId == space.id {
+                let preview = mergeFetchedMessages(messagesWithNames, into: self.messages)
+                changed = self.messages != preview
+            } else {
+                changed = false
+            }
 
             // The open chat reacts to new arrivals immediately; the 30-second
             // background refresh covers everything else. Both go through the
@@ -1024,12 +1046,14 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             messagesSpaceId = space.id
 
+#if DEBUG
             // Shadow Step 3 pipeline: diff + immutable rows in background only.
             let pipelineMessages = merged
             let pipelineSpaceId = space.id
             Task.detached(priority: .utility) { [feedPipeline] in
                 await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadMessages")
             }
+#endif
             PerfBeacon.end("Lenta", phase: "assign", detail: "changed=\(mergedChanged)")
 #if DEBUG
             if ReactionDiagnosticsLogger.shared.isEnabled {
@@ -1178,11 +1202,13 @@ class ChatViewModel: NSObject,ObservableObject {
             messagesPageToken = page.nextPageToken
             hasMoreMessages = page.nextPageToken != nil
 
+#if DEBUG
             let pipelineMessages = messages
             let pipelineSpaceId = space.id
             Task.detached(priority: .utility) { [feedPipeline] in
                 await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadPrevious")
             }
+#endif
 
             await ArchiveStore.shared.merge(spaceId: space.id, spaceName: space.name, messages: messages)
             PerfBeacon.mark("Lenta", phase: "loadPrevious", detail: "added=\(unique.count), total=\(messages.count)")
@@ -2571,6 +2597,7 @@ class ChatViewModel: NSObject,ObservableObject {
             invalidateThreadInfo()
         }
 
+#if DEBUG
         // Shadow pipeline: reaction changes must be reflected in diff.
         if foundInFeed, let spaceId = selectedSpace?.id ?? messagesSpaceId {
             let pipelineMessages = messages
@@ -2578,6 +2605,7 @@ class ChatViewModel: NSObject,ObservableObject {
                 await feedPipeline.ingest(spaceId: spaceId, messages: pipelineMessages, source: "reaction")
             }
         }
+#endif
 
         let overwriteWithEmpty = !wasEmpty && normalized.isEmpty
         ReactionDiagnosticsLogger.shared.log(
@@ -3446,7 +3474,7 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             
             let name = await getDirectChatDisplayName(userId: userId)
-            if let index = spaces.firstIndex(where: { $0.id == space.id }) {
+            if let index = spaces.firstIndex(where: { $0.id == space.id }), spaces[index].name != name {
                 spaces[index].name = name
                 print("✅ Updated chat name: \(name)")
             }

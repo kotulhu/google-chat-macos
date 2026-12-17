@@ -1,17 +1,27 @@
 import SwiftUI
 
+private struct SendableAttachmentImage: @unchecked Sendable {
+    let image: NSImage
+}
+
 /// A compact attachment card: an inline image preview with lazy loading,
 /// or a file row with icon, name, size and a download button.
 struct AttachmentView: View {
     let attachment: Attachment
-    @State private var imageData: Data?
+    @State private var decodedImage: NSImage?
     @State private var downloadProgress: Double?
+
+    private static let byteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
     
     var body: some View {
         Group {
             if attachment.isImage {
-                if let imageData, let nsImage = NSImage(data: imageData) {
-                    Image(nsImage: nsImage)
+                if let decodedImage {
+                    Image(nsImage: decodedImage)
                         .resizable()
                         .scaledToFit()
                         .frame(maxHeight: 200)
@@ -57,18 +67,33 @@ struct AttachmentView: View {
         }
     }
 
-    /// Loads the preview image from its thumbnail (or full) URL.
+    /// Loads the preview image from cache or its thumbnail (or full) URL,
+    /// decoding off the main thread.
     private func loadImage() async {
         guard let loadURL = attachment.thumbnailURL ?? attachment.url else {
             print("No URL to load")
             return
         }
-        do {
-            let (data, _) = try await URLSession.shared.data(from: loadURL)
-            imageData = data
-            await archiveMedia(data)
-        } catch {
-            print("Failed to load image: \(error)")
+        let cacheKey = attachment.resourceName ?? loadURL.absoluteString
+        let data: Data
+        if let cached = AttachmentCache.shared.get(forKey: cacheKey) {
+            data = cached
+        } else {
+            do {
+                let (fetched, _) = try await URLSession.shared.data(from: loadURL)
+                data = fetched
+                AttachmentCache.shared.set(data, forKey: cacheKey)
+                await archiveMedia(data)
+            } catch {
+                print("Failed to load image: \(error)")
+                return
+            }
+        }
+        let box = await Task.detached(priority: .utility) {
+            NSImage(data: data).map { SendableAttachmentImage(image: $0) }
+        }.value
+        if let image = box?.image {
+            decodedImage = image
         }
     }
 
@@ -105,8 +130,6 @@ struct AttachmentView: View {
 
     /// Formats a byte count using the system file-size formatter.
     private func formatBytes(_ bytes: Int64) -> String {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        Self.byteFormatter.string(fromByteCount: bytes)
     }
 }

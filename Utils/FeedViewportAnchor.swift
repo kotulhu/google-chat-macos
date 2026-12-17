@@ -99,6 +99,9 @@ final class FeedViewportAnchorController {
     private var lastUserScrollAt: Date?
     private var pendingRestore: DispatchWorkItem?
     private var pendingDeltaY: CGFloat = 0
+#if DEBUG
+    private var layoutPassCountSinceReset: Int = 0
+#endif
 
     func reset() {
         pendingRestore?.cancel()
@@ -115,6 +118,9 @@ final class FeedViewportAnchorController {
         mode = FeedScrollMode.current()
         visibility.mode = mode
         visibility.intersectingIDs = []
+#if DEBUG
+        layoutPassCountSinceReset = 0
+#endif
     }
 
     /// Call before `scrollTo` from a button or quote tap so the next layout
@@ -156,6 +162,9 @@ final class FeedViewportAnchorController {
 
     /// Ingests a layout snapshot.
     func handle(_ snapshot: FeedLayoutSnapshot, proxy: ScrollViewProxy) {
+#if DEBUG
+        layoutPassCountSinceReset += 1
+#endif
         let hadContent = content != .zero
         let previousContent = content
         let previousHeights = rowHeights
@@ -281,10 +290,9 @@ final class FeedViewportAnchorController {
 #endif
             return
         }
-        if let ignoreUntil, Date() < ignoreUntil {
-            pendingDeltaY = 0
-            return
-        }
+        // Step 3: no fixed 0.4s ignore window in newRules; settle debounce in
+        // scheduleBottomRestore() decides when to scroll. Keep ignore only for
+        // legacy/observation paths (handled elsewhere).
 
         if pinnedNow {
             pendingDeltaY = 0
@@ -451,12 +459,18 @@ final class FeedViewportAnchorController {
         guard viewport.height > 1 || (scrollBridge?.state.viewportHeight ?? 0) > 1 else { return }
         let distance = scrollBridge?.state.distanceToBottom ?? (contentBottom - viewport.maxY)
         guard distance > Self.driftThreshold else { return }
+        // Step 3: wait for layout to settle (height quiet for ~120ms) instead of
+        // scrolling immediately during a burst of layout passes.
         pendingRestore?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.scrollToBottom(proxy: proxy, reason: "pinned_bottom")
+            guard let self else { return }
+            // Re-check distance after settle.
+            let d = self.scrollBridge?.state.distanceToBottom ?? (self.contentBottom - self.viewport.maxY)
+            guard d > Self.driftThreshold else { return }
+            self.scrollToBottom(proxy: proxy, reason: "pinned_bottom_settled")
         }
         pendingRestore = work
-        DispatchQueue.main.async(execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, reason: String) {
@@ -464,10 +478,17 @@ final class FeedViewportAnchorController {
 #if DEBUG
         logAction(reason, deltaY: 0, userScrollingNow: isUserScrollingNow(bridgeState: scrollBridge?.state), pinnedNow: true)
 #endif
-        proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
-        // Also nudge the real NSScrollView for reliability in new mode.
-        if mode == .newRules {
-            scrollBridge?.scrollToBottom()
+        // One owner for bottom pin in newRules: AppKit bridge (matches compensation path).
+        // Legacy/observation keep ScrollViewReader for compatibility.
+        switch mode {
+        case .legacy, .observation:
+            proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
+        case .newRules:
+            if scrollBridge?.isAttached == true {
+                scrollBridge?.scrollToBottom()
+            } else {
+                proxy.scrollTo(Self.bottomSentinelID, anchor: .bottom)
+            }
         }
     }
 
@@ -646,6 +667,10 @@ final class FeedViewportAnchorController {
 
     private func logAction(_ action: String, deltaY: CGFloat, userScrollingNow: Bool, pinnedNow: Bool) {
         guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
+        let sentinel = frames[Self.bottomSentinelID]
+        let docH = content.height
+        let vpH = viewport.height
+        let maxOffset = max(0, docH - vpH)
         ReactionDiagnosticsLogger.shared.log(
             stage: "scroll_anchor",
             messageId: nil,
@@ -660,7 +685,16 @@ final class FeedViewportAnchorController {
                 "deltaY": Double(deltaY),
                 "isUserScrolling": userScrollingNow,
                 "isPinnedToBottom": pinnedNow,
-                "distanceToBottom": scrollBridge.map { Double($0.state.distanceToBottom) } ?? NSNull()
+                "distanceToBottom": scrollBridge.map { Double($0.state.distanceToBottom) } ?? NSNull(),
+                "source": action,
+                "contentHeight": Double(docH),
+                "viewportHeight": Double(vpH),
+                "viewportMinY": Double(viewport.minY),
+                "maxOffset": Double(maxOffset),
+                "sentinelMinY": sentinel.map { Double($0.minY) } ?? NSNull(),
+                "sentinelMaxY": sentinel.map { Double($0.maxY) } ?? NSNull(),
+                "frameCount": frames.count,
+                "layoutPassCount": layoutPassCountSinceReset
             ]
         )
     }

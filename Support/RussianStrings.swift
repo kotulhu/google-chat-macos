@@ -119,6 +119,8 @@ public enum RussianStrings {
         "reaction.picker.title": "Выбор реакции",
         "reaction.search.placeholder": "Поиск эмодзи",
         "reaction.search.empty": "Ничего не найдено",
+        "reaction.quick.send": "Отправить реакцию сообщением",
+        "reaction.quick.title": "Отправить как сообщение (можно несколько подряд)",
         "category.smileys": "Смайлики",
         "category.people": "Жесты и люди",
         "category.animals": "Животные и природа",

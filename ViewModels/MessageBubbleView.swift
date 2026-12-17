@@ -174,57 +174,63 @@ if let forwarded = message.forwardedMessage {
                                     // Подтягиваем имена пользователей, которые ещё не разрешены,
                                     // чтобы подсказка обновлялась по мере готовности данных.
                                     Task { await nameResolver.resolve(userIds: Set(reaction.userIds)) }
-                                    ReactionDiagnosticsLogger.shared.log(
-                                        stage: "ui",
-                                        messageId: message.id,
-                                        spaceId: nil,
-                                        createdTime: message.timestamp,
-                                        loadedVia: nil,
-                                        fields: [
-                                            "modelReactionCount": message.reactions.count,
-                                            "displayedReactionCount": message.reactions.count,
-                                            "uiMismatch": false,
-                                            "chipEmoji": reaction.emoji,
-                                            "chipCount": reaction.count,
-                                            "chipIsMine": reaction.isMine,
-                                            "chipEvent": "render",
-                                        ]
-                                    )
+                                    if ReactionDiagnosticsLogger.shared.isEnabled {
+                                        ReactionDiagnosticsLogger.shared.log(
+                                            stage: "ui",
+                                            messageId: message.id,
+                                            spaceId: nil,
+                                            createdTime: message.timestamp,
+                                            loadedVia: nil,
+                                            fields: [
+                                                "modelReactionCount": message.reactions.count,
+                                                "displayedReactionCount": message.reactions.count,
+                                                "uiMismatch": false,
+                                                "chipEmoji": reaction.emoji,
+                                                "chipCount": reaction.count,
+                                                "chipIsMine": reaction.isMine,
+                                                "chipEvent": "render",
+                                            ]
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
                     .frame(maxWidth: 260, alignment: message.isFromMe ? .trailing : .leading)
                     .onAppear {
-                        ReactionDiagnosticsLogger.shared.log(
-                            stage: "ui",
-                            messageId: message.id,
-                            spaceId: nil,
-                            createdTime: message.timestamp,
-                            loadedVia: nil,
-                            fields: [
-                                "modelReactionCount": message.reactions.count,
-                                "displayedReactionCount": message.reactions.count,
-                                "uiMismatch": false,
-                                "chipEvent": "sectionAppear",
-                            ]
-                        )
+                        if ReactionDiagnosticsLogger.shared.isEnabled {
+                            ReactionDiagnosticsLogger.shared.log(
+                                stage: "ui",
+                                messageId: message.id,
+                                spaceId: nil,
+                                createdTime: message.timestamp,
+                                loadedVia: nil,
+                                fields: [
+                                    "modelReactionCount": message.reactions.count,
+                                    "displayedReactionCount": message.reactions.count,
+                                    "uiMismatch": false,
+                                    "chipEvent": "sectionAppear",
+                                ]
+                            )
+                        }
                     }
                     .onChange(of: message.reactions.count) { oldCount, newCount in
-                        ReactionDiagnosticsLogger.shared.log(
-                            stage: "ui",
-                            messageId: message.id,
-                            spaceId: nil,
-                            createdTime: message.timestamp,
-                            loadedVia: nil,
-                            fields: [
-                                "modelReactionCount": newCount,
-                                "displayedReactionCount": newCount,
-                                "uiMismatch": false,
-                                "oldCount": oldCount,
-                                "chipEvent": "countChanged",
-                            ]
-                        )
+                        if ReactionDiagnosticsLogger.shared.isEnabled {
+                            ReactionDiagnosticsLogger.shared.log(
+                                stage: "ui",
+                                messageId: message.id,
+                                spaceId: nil,
+                                createdTime: message.timestamp,
+                                loadedVia: nil,
+                                fields: [
+                                    "modelReactionCount": newCount,
+                                    "displayedReactionCount": newCount,
+                                    "uiMismatch": false,
+                                    "oldCount": oldCount,
+                                    "chipEvent": "countChanged",
+                                ]
+                            )
+                        }
                     }
                 }
                 
@@ -507,6 +513,20 @@ if let forwarded = message.forwardedMessage {
         print("📋 Text copied")
     }
 
+    @MainActor
+    private static var dateFormatters: [String: DateFormatter] = [:]
+
+    @MainActor
+    private static func cachedDateFormatter(key: String, configure: (DateFormatter) -> Void) -> DateFormatter {
+        if let existing = dateFormatters[key] {
+            return existing
+        }
+        let formatter = DateFormatter()
+        configure(formatter)
+        dateFormatters[key] = formatter
+        return formatter
+    }
+
     /// Formats the message timestamp: time for today, "Yesterday"-style for
     /// yesterday, weekday + time within the week, else a short date.
     private func formatFullDate(_ date: Date) -> String {
@@ -515,26 +535,35 @@ if let forwarded = message.forwardedMessage {
         let localeID = L.isRussian ? "ru_RU" : "en_US"
         
         if calendar.isDateInToday(date) {
-            let formatter = DateFormatter()
-            formatter.timeStyle = .short
+            let formatter = Self.cachedDateFormatter(key: "today") {
+                $0.timeStyle = .short
+            }
             return formatter.string(from: date)
         } else if calendar.isDateInYesterday(date) {
-            let formatter = DateFormatter()
-            formatter.dateFormat = L.str("date.yesterday")
+            let format = L.str("date.yesterday")
+            let formatter = Self.cachedDateFormatter(key: "yesterday_\(localeID)_\(format)") {
+                $0.dateFormat = format
+            }
             return formatter.string(from: date)
         } else if let daysAgo = calendar.dateComponents([.day], from: date, to: now).day, daysAgo < 7 {
-            let formatter = DateFormatter()
-            formatter.dateFormat = "EEEE, HH:mm"
-            formatter.locale = Locale(identifier: localeID)
+            let formatter = Self.cachedDateFormatter(key: "weekday_\(localeID)") {
+                $0.dateFormat = "EEEE, HH:mm"
+                $0.locale = Locale(identifier: localeID)
+            }
             return formatter.string(from: date)
         } else {
-            let formatter = DateFormatter()
-            formatter.dateStyle = .short
-            formatter.timeStyle = .short
-            formatter.locale = Locale(identifier: localeID)
+            let formatter = Self.cachedDateFormatter(key: "short_\(localeID)") {
+                $0.dateStyle = .short
+                $0.timeStyle = .short
+                $0.locale = Locale(identifier: localeID)
+            }
             return formatter.string(from: date)
         }
     }
+}
+
+private struct SendableDecodedImage: @unchecked Sendable {
+    let image: NSImage
 }
 
 
@@ -546,7 +575,7 @@ struct AttachmentRow: View {
     let accessToken: String
     var rowID: String = ""
     @ObservedObject var viewportVisibility: FeedViewportVisibility = .dummy
-    @State private var imageData: Data?
+    @State private var decodedImage: NSImage?
     @State private var isLoading = true
     /// Set while the row is inside the viewport. Nothing is downloaded before
     /// that, so a fast scroll through a long feed does not start fetches for
@@ -596,7 +625,7 @@ struct AttachmentRow: View {
             _wasReservedFromProbe = State(initialValue: false)
             _reservedDisplaySize = State(initialValue: MediaLayout.fallbackSize)
         }
-        _imageData = State(initialValue: nil)
+        _decodedImage = State(initialValue: nil)
         _isLoading = State(initialValue: true)
         _isInViewport = State(initialValue: false)
         _fileSize = State(initialValue: 0)
@@ -666,10 +695,10 @@ struct AttachmentRow: View {
             if attachment.isGif {
                 gifContent
             } else if attachment.isImage {
-                if let imageData, let nsImage = NSImage(data: imageData) {
+                if let decodedImage {
                     VStack(alignment: .leading, spacing: 4) {
                         imageSlot {
-                            Image(nsImage: nsImage)
+                            Image(nsImage: decodedImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                         }
@@ -805,9 +834,9 @@ struct AttachmentRow: View {
     /// orientation) so the next launch can reserve the exact slot without a
     /// network round trip. Never reads `NSImage.size` in points and never
     /// changes the current slot size, so the feed does not reflow.
-    private func rememberDimensions(from data: Data, forKey key: String) {
+    private func rememberDimensions(from data: Data, decodedImage: NSImage? = nil, forKey key: String) {
         let size = ImageDimensionProbe.size(fromPartial: data)
-            ?? NSImage(data: data).flatMap { MediaLayout.pixelSize(of: $0) }
+            ?? (decodedImage ?? NSImage(data: data)).flatMap { MediaLayout.pixelSize(of: $0) }
         guard let size, size.width > 0, size.height > 0 else { return }
         ImageDimensions.shared.store(size, forKey: key,
                                      kind: attachment.isGif ? "gif" : "image")
@@ -924,18 +953,26 @@ struct AttachmentRow: View {
         return nil
     }
 
+    /// Decodes image bytes off the main thread so `body` never parses raw data.
+    private func decodeImage(_ data: Data) async -> NSImage? {
+        let box = await Task.detached(priority: .utility) {
+            NSImage(data: data).map { SendableDecodedImage(image: $0) }
+        }.value
+        return box?.image
+    }
+
     /// Loads the attachment image: hits the memory/disk cache first, otherwise
     /// downloads and decodes the bytes, keeping the decode off the main actor.
     private func loadImage() async {
         let cacheKey = imageCacheKey
         if let cachedData = ImageCache.shared.get(forKey: cacheKey) {
-            PerfBeacon.measure("Image", phase: "nsImageDecode", minMs: 3, detail: "cacheHit, bytes=\(cachedData.count)") {
-                _ = NSImage(data: cachedData)
-            }
-            if NSImage(data: cachedData) != nil {
-                rememberDimensions(from: cachedData, forKey: cacheKey)
+            PerfBeacon.start("Image", phase: "nsImageDecode")
+            let decoded = await decodeImage(cachedData)
+            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "cacheHit, bytes=\(cachedData.count)")
+            if let decoded {
+                rememberDimensions(from: cachedData, decodedImage: decoded, forKey: cacheKey)
                 await MainActor.run {
-                    self.imageData = cachedData
+                    self.decodedImage = decoded
                     self.isLoading = false
                 }
             } else {
@@ -952,13 +989,13 @@ struct AttachmentRow: View {
             PerfBeacon.end("Image", phase: "loadImageData", detail: "bytes=\(data.count), key=\(cacheKey)")
             if Task.isCancelled { return }
             ImageCache.shared.set(data, forKey: cacheKey)
-            PerfBeacon.measure("Image", phase: "nsImageDecode", minMs: 3, detail: "network, bytes=\(data.count)") {
-                _ = NSImage(data: data)
-            }
-            if NSImage(data: data) != nil {
-                rememberDimensions(from: data, forKey: cacheKey)
+            PerfBeacon.start("Image", phase: "nsImageDecode")
+            let decoded = await decodeImage(data)
+            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "network, bytes=\(data.count)")
+            if let decoded {
+                rememberDimensions(from: data, decodedImage: decoded, forKey: cacheKey)
                 await MainActor.run {
-                    self.imageData = data
+                    self.decodedImage = decoded
                     self.isLoading = false
                 }
             } else {
@@ -1333,10 +1370,14 @@ struct AttachmentRow: View {
         }
     }
     
-    /// Formats a byte count using the system file-size formatter.
-    private func formatBytes(_ bytes: Int64) -> String {
+    private static let byteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
-        return formatter.string(fromByteCount: bytes)
+        return formatter
+    }()
+
+    /// Formats a byte count using the system file-size formatter.
+    private func formatBytes(_ bytes: Int64) -> String {
+        Self.byteFormatter.string(fromByteCount: bytes)
     }
 }

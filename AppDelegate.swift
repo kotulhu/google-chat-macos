@@ -24,6 +24,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
+        // Single-window app: disable macOS window tabbing ("+" new-tab affordance).
+        NSWindow.allowsAutomaticWindowTabbing = false
+
         print("✅ AppDelegate: applicationDidFinishLaunching")
         
         let appleEventManager = NSAppleEventManager.shared()
@@ -50,6 +53,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         windowCloseDelegate = closeDelegate
         DispatchQueue.main.async {
             if let window = NSApplication.shared.windows.first {
+                window.tabbingMode = .disallowed
                 window.delegate = closeDelegate
             }
         }

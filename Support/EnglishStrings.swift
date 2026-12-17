@@ -118,6 +118,8 @@ public enum EnglishStrings {
         "reaction.picker.title": "Choose reaction",
         "reaction.search.placeholder": "Search emoji",
         "reaction.search.empty": "No emoji found",
+        "reaction.quick.send": "Send reaction as message",
+        "reaction.quick.title": "Send as message (you can send several in a row)",
         "category.smileys": "Smileys",
         "category.people": "Gestures & People",
         "category.animals": "Animals & Nature",

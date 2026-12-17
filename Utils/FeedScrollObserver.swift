@@ -25,6 +25,8 @@ final class FeedScrollBridge: ObservableObject {
     fileprivate weak var clipView: NSClipView?
     nonisolated(unsafe) fileprivate var programmaticUntil: Date?
 
+    var isAttached: Bool { scrollView != nil && clipView != nil }
+
     var isUserOrInertialScrolling: Bool {
         state.phase == .userScrolling || state.phase == .inertial
     }
@@ -41,6 +43,26 @@ final class FeedScrollBridge: ObservableObject {
         let constrained = clipView.constrainBoundsRect(NSRect(origin: proposed, size: clipView.bounds.size)).origin
         clipView.scroll(to: constrained)
         scrollView?.reflectScrolledClipView(clipView)
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            let docH = scrollView?.documentView?.bounds.height ?? 0
+            let vpH = clipView.bounds.height
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor", messageId: nil, spaceId: nil, createdTime: nil, loadedVia: "FeedScrollBridge",
+                fields: [
+                    "event": "programmatic_scroll",
+                    "source": "scrollBridge.scrollBy",
+                    "action": "nsclip_scrollBy",
+                    "deltaY": Double(deltaY),
+                    "clipOriginYBefore": Double(current.y),
+                    "clipOriginYAfter": Double(constrained.y),
+                    "contentHeight": Double(docH),
+                    "viewportHeight": Double(vpH),
+                    "maxOffset": Double(max(0, docH - vpH))
+                ]
+            )
+        }
+#endif
     }
 
     func scrollToBottom() {
@@ -53,6 +75,25 @@ final class FeedScrollBridge: ObservableObject {
         let constrained = clipView.constrainBoundsRect(NSRect(origin: proposed, size: clipView.bounds.size)).origin
         clipView.scroll(to: constrained)
         scrollView.reflectScrolledClipView(clipView)
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor", messageId: nil, spaceId: nil, createdTime: nil, loadedVia: "FeedScrollBridge",
+                fields: [
+                    "event": "programmatic_scroll",
+                    "source": "scrollBridge.scrollToBottom",
+                    "action": "nsclip_scrollToBottom",
+                    "clipOriginYBefore": Double(current.y),
+                    "clipOriginYAfter": Double(constrained.y),
+                    "contentHeight": Double(docHeight),
+                    "viewportHeight": Double(clipView.bounds.height),
+                    "maxOffset": Double(maxY),
+                    "distanceToBottomBefore": Double(max(0, docHeight - (current.y + clipView.bounds.height))),
+                    "distanceToBottomAfter": Double(max(0, docHeight - (constrained.y + clipView.bounds.height)))
+                ]
+            )
+        }
+#endif
     }
 
     fileprivate func updateState(_ state: FeedScrollState) {
@@ -196,6 +237,9 @@ struct FeedScrollObserver: NSViewRepresentable {
 
             #if DEBUG
             if ReactionDiagnosticsLogger.shared.isEnabled {
+                let maxOffset = max(0, docHeight - viewportHeight)
+                let clipOriginY = Double(clip.bounds.origin.y)
+                let overshoot = Double(clip.bounds.origin.y - maxOffset)
                 ReactionDiagnosticsLogger.shared.log(
                     stage: "scroll_anchor",
                     messageId: nil,
@@ -208,7 +252,10 @@ struct FeedScrollObserver: NSViewRepresentable {
                         "isPinnedToBottom": pinned,
                         "distanceToBottom": Double(distanceToBottom),
                         "viewportHeight": Double(viewportHeight),
-                        "contentHeight": Double(docHeight)
+                        "contentHeight": Double(docHeight),
+                        "clipOriginY": clipOriginY,
+                        "maxOffset": Double(maxOffset),
+                        "scrollOvershoot": overshoot
                     ]
                 )
             }

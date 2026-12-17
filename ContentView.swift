@@ -388,6 +388,8 @@ struct ChatDetailView: View {
     @State private var inputHeight: CGFloat = 36
     @StateObject private var windowObserver = WindowHeightObserver()
     @State private var isShowingMembers = false
+    @State private var isQuickReactionPickerPresented = false
+    private let quickReactionEmojis = ["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉", "👀", "✅"]
     @State private var editingMessage: Message?
     @State private var editingText = ""
     @State private var quotedDraft: Message?
@@ -600,10 +602,71 @@ struct ChatDetailView: View {
                 if pinFeedToBottom {
                     // New rules: never programmatic scroll during user scroll/inertia.
                     if FeedScrollMode.current() == .newRules && feedScrollBridge.isUserOrInertialScrolling {
+#if DEBUG
+                        if ReactionDiagnosticsLogger.shared.isEnabled {
+                            ReactionDiagnosticsLogger.shared.log(
+                                stage: "scroll_anchor",
+                                messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
+                                fields: [
+                                    "event": "programmatic_scroll",
+                                    "source": "onChange_conversationMessages",
+                                    "action": "skipped_user_scrolling",
+                                    "mode": FeedScrollMode.current().rawValue,
+                                    "isPinnedToBottom": pinFeedToBottom
+                                ]
+                            )
+                        }
+#endif
                         return
                     }
-                    // In new mode anchor controller handles bottom follow; keep this
-                    // legacy-compatible nudge only when pinned.
+                    // Step 1: one bottom-pin owner. In newRules anchor controller owns it
+                    // (AppKit bridge). Legacy keeps the old ScrollViewReader nudge.
+                    if FeedScrollMode.current() == .newRules {
+#if DEBUG
+                        if ReactionDiagnosticsLogger.shared.isEnabled {
+                            let st = feedScrollBridge.state
+                            ReactionDiagnosticsLogger.shared.log(
+                                stage: "scroll_anchor",
+                                messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
+                                fields: [
+                                    "event": "programmatic_scroll",
+                                    "source": "onChange_conversationMessages",
+                                    "action": "delegated_to_anchor_controller",
+                                    "mode": FeedScrollMode.current().rawValue,
+                                    "isPinnedToBottom": pinFeedToBottom,
+                                    "bridgePhase": st.phase.rawValue,
+                                    "bridgeDistanceToBottom": Double(st.distanceToBottom),
+                                    "bridgeContentHeight": Double(st.contentHeight),
+                                    "bridgeViewportHeight": Double(st.viewportHeight),
+                                    "bridgeMaxOffset": Double(max(0, st.contentHeight - st.viewportHeight))
+                                ]
+                            )
+                        }
+#endif
+                        // Do not scroll here; anchor.handle() will pin after layout settles.
+                        return
+                    }
+#if DEBUG
+                    if ReactionDiagnosticsLogger.shared.isEnabled {
+                        let st = feedScrollBridge.state
+                        ReactionDiagnosticsLogger.shared.log(
+                            stage: "scroll_anchor",
+                            messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
+                            fields: [
+                                "event": "programmatic_scroll",
+                                "source": "onChange_conversationMessages",
+                                "action": "proxy_scrollTo_bottomSentinel",
+                                "mode": FeedScrollMode.current().rawValue,
+                                "isPinnedToBottom": pinFeedToBottom,
+                                "bridgePhase": st.phase.rawValue,
+                                "bridgeDistanceToBottom": Double(st.distanceToBottom),
+                                "bridgeContentHeight": Double(st.contentHeight),
+                                "bridgeViewportHeight": Double(st.viewportHeight),
+                                "bridgeMaxOffset": Double(max(0, st.contentHeight - st.viewportHeight))
+                            ]
+                        )
+                    }
+#endif
                     feedAnchor.beginProgrammaticScroll()
                     proxy.scrollTo(Self.feedBottomID, anchor: .bottom)
                 }
@@ -829,6 +892,26 @@ struct ChatDetailView: View {
     /// Deliberately unanimated: the reader pressed a "go to the end" button and
     /// expects to be there at once.
     private func scrollToNewestMessage() {
+#if DEBUG
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            let st = feedScrollBridge.state
+            ReactionDiagnosticsLogger.shared.log(
+                stage: "scroll_anchor",
+                messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
+                fields: [
+                    "event": "programmatic_scroll",
+                    "source": "jumpToNewestMessage",
+                    "action": "proxy_scrollTo_bottomSentinel",
+                    "mode": FeedScrollMode.current().rawValue,
+                    "bridgePhase": st.phase.rawValue,
+                    "bridgeDistanceToBottom": Double(st.distanceToBottom),
+                    "bridgeContentHeight": Double(st.contentHeight),
+                    "bridgeViewportHeight": Double(st.viewportHeight),
+                    "bridgeMaxOffset": Double(max(0, st.contentHeight - st.viewportHeight))
+                ]
+            )
+        }
+#endif
         pinFeedToBottom = true
         feedAnchor.beginProgrammaticScroll()
         scrollProxy?.scrollTo(Self.feedBottomID, anchor: .bottom)
@@ -1124,6 +1207,34 @@ struct ChatDetailView: View {
                         Image(systemName: selectedFiles.isEmpty ? "paperclip" : "paperclip.badge.ellipsis")
                     }
                     .help(L.str("attach.files"))
+
+                    Button {
+                        isQuickReactionPickerPresented.toggle()
+                    } label: {
+                        Image(systemName: "face.smiling")
+                    }
+                    .help(L.str("reaction.quick.send"))
+                    .popover(isPresented: $isQuickReactionPickerPresented, arrowEdge: .top) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(L.str("reaction.quick.title"))
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            LazyVGrid(columns: Array(repeating: GridItem(.fixed(34), spacing: 6), count: 5), spacing: 6) {
+                                ForEach(quickReactionEmojis, id: \.self) { emoji in
+                                    Button {
+                                        sendQuickReactionMessage(emoji)
+                                    } label: {
+                                        Text(emoji)
+                                            .font(.title3)
+                                            .frame(width: 32, height: 32)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                        .padding(10)
+                        .frame(width: 220)
+                    }
                     
                     MessageInputTextView(
                         text: $newMessageText,
@@ -1203,6 +1314,21 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
         Task {
             if await chatVM.updateMessage(message, text: editingText) {
                 editingMessage = nil
+            }
+        }
+    }
+
+    /// Sends an emoji reaction as a standalone message. The picker stays open so
+    /// several reactions can be sent in a row.
+    private func sendQuickReactionMessage(_ emoji: String) {
+        guard !chatVM.selectedSpaceIsIncomingMessageRequest && !chatVM.selectedSpaceIsRequestPending else { return }
+        Task {
+            let sent = await chatVM.sendMessage(emoji)
+            guard sent else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                pinFeedToBottom = true
+                feedAnchor.beginProgrammaticScroll()
+                scrollProxy?.scrollTo(Self.feedBottomID, anchor: .bottom)
             }
         }
     }

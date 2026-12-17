@@ -74,6 +74,19 @@ class MessageCache {
         }
         return try? decoder.decode([Message].self, from: data)
     }
+
+    /// Loads and decodes the cached messages of a space off the main thread.
+    func getAsync(spaceId: String) async -> [Message]? {
+        let fileURL = diskURL(forKey: spaceId)
+        return await Task.detached(priority: .userInitiated) {
+            guard let data = try? Data(contentsOf: fileURL) else {
+                return nil
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try? decoder.decode([Message].self, from: data)
+        }.value
+    }
     
     /// Encodes and stores the messages of a space off the main thread.
     ///
