@@ -116,6 +116,18 @@ actor ArchiveStore {
         scheduleFlush()
     }
 
+    func removeMessages(_ ids: Set<String>, spaceId: String) {
+        guard !ids.isEmpty, var archive = spaces[spaceId] ?? loadSpace(spaceId) else { return }
+        archive.messages.removeAll { ids.contains($0.id) }
+        archive.updatedAt = Date()
+        spaces[spaceId] = archive
+        touchSpace(spaceId)
+        summaryByID[spaceId] = SpaceArchiveSummary(spaceId: spaceId, spaceName: archive.spaceName,
+            messageCount: archive.messages.count, updatedAt: archive.updatedAt)
+        dirtySpaceIDs.insert(spaceId)
+        scheduleFlush()
+    }
+
     /// Merges a single (possibly updated) message — e.g. after a reaction toggle.
     func mergeMessage(spaceId: String, message: Message) {
         guard !spaceId.isEmpty else { return }

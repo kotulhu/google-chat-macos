@@ -13,7 +13,11 @@ class ChatViewModel: NSObject,ObservableObject {
     /// The currently open chat.
     @Published var selectedSpace: ChatSpace? {
         didSet {
-            if oldValue?.id != selectedSpace?.id { readyFeedID = nil }
+            if oldValue?.id != selectedSpace?.id {
+                readyFeedID = nil
+                openingTime = Date()
+                needsInitialPage = true
+            }
         }
     }
     @Published private(set) var readyFeedID: String?
@@ -581,23 +585,137 @@ class ChatViewModel: NSObject,ObservableObject {
         tokenRefreshTimer?.invalidate()
         tokenRefreshTimer = nil
     }
-    /// Starts the 5-second message poll for the given space (only while the
-    /// space stays selected) and resumes reaction viewport tracking.
-    func startPolling(for space: ChatSpace) {
-        stopPolling()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-            guard let self = self, let currentSpace = self.selectedSpace, currentSpace.id == space.id else { return }
-            Task {
-                PerfBeacon.mark("Lenta", phase: "pollTick")
-                await self.loadMessages(for: space)
+    @Published var syncWarning: String?
+    private var eventWindow = EventWindow(start: Date())
+    private var eventTask: Task<Void, Never>?
+    private var pendingReactionIDs = Set<String>()
+    private var openingTime = Date()
+    private var needsInitialPage = true
+
+    func changeSyncMode() {
+        if ChatSyncMode.current == .spaceEvents { syncWarning = nil }
+        guard chatService != nil else { return }
+        startBackgroundRefresh()
+        if let space = selectedSpace, pollTimer != nil {
+            startPolling(for: space, since: Date().addingTimeInterval(-30))
+        }
+    }
+
+    func startPolling(for space: ChatSpace, since: Date? = nil) {
+        pollTimer?.invalidate()
+        eventTask?.cancel()
+        eventTask = nil
+        pendingReactionIDs.removeAll()
+        eventWindow = EventWindow(start: (since ?? openingTime).addingTimeInterval(-15))
+        let mode = ChatSyncMode.current
+        pollTimer = Timer.scheduledTimer(withTimeInterval: mode.activeInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.selectedSpace?.id == space.id, self.pollTimer != nil,
+                      mode == ChatSyncMode.current else { return }
+                if mode == .polling {
+                    await self.loadMessages(for: space)
+                } else if self.eventTask == nil {
+                    self.eventTask = Task { [weak self] in
+                        await self?.pollEvents(in: space)
+                        if !Task.isCancelled { self?.eventTask = nil }
+                    }
+                }
             }
         }
         reactionViewportController.start()
-        print("🔄 [Poll] startPolling for: \(space.name)  reactions-viewport=started")
+    }
+
+    private func pollEvents(in space: ChatSpace) async {
+        guard let service = chatService, messagesSpaceId == space.id else { return }
+        let until = eventWindow.end ?? Date()
+        if needsInitialPage || until.timeIntervalSince(eventWindow.start) >= 27 * 86400 || until <= eventWindow.start {
+            eventWindow = EventWindow(start: Date().addingTimeInterval(-15))
+            await loadMessages(for: space)
+            return
+        }
+        let generation = messageLoadGeneration[space.id]
+        do {
+            // Spend at most one events page per tick, including catch-up after sleep.
+            let (events, page) = try await service.fetchSpaceEvents(space: space.id, window: eventWindow, until: until)
+            guard !Task.isCancelled, selectedSpace?.id == space.id, service === chatService,
+                  generation == messageLoadGeneration[space.id] else { return }
+            if syncWarning != nil { syncWarning = nil }
+            pendingReactionIDs.formUnion(events.reactionTargets)
+            pendingReactionIDs.subtract(events.removed)
+            if !page.history.isEmpty || !events.removed.isEmpty {
+                let senders = Set(page.messages.compactMap(\.senderId))
+                if !senders.isEmpty { await nameResolver.resolve(userIds: senders) }
+                guard !Task.isCancelled, selectedSpace?.id == space.id, generation == messageLoadGeneration[space.id] else { return }
+                await applyEventMessages(events, page: page, space: space)
+            }
+            guard !Task.isCancelled, selectedSpace?.id == space.id else { return }
+            eventWindow.advance(events, until: until)
+            // Coalesce bursts. Offscreen messages are refreshed when shown.
+            pendingReactionIDs = pendingReactionIDs.filter { reactionViewportController.isVisible(id: $0) }
+            if reactionInflightCount < reactionMaxInflight,
+               let id = pendingReactionIDs.sorted().first(where: {
+                   !togglingReactionMessageIds.contains($0) && reactionLoadState[$0] != .loading
+               }) {
+                pendingReactionIDs.remove(id)
+                await loadReactions(for: id, force: true)
+            }
+        } catch {
+            guard !Task.isCancelled, selectedSpace?.id == space.id else { return }
+            let failure = error as NSError
+            if failure.domain == "SpaceEvents" && [400, 403, 404].contains(failure.code) {
+                syncWarning = L.str("sync.failure", String(failure.code))
+                UserDefaults.standard.set(ChatSyncMode.polling.rawValue, forKey: ChatSyncMode.key)
+            } else {
+                // Keep the cursor intact. The next scheduled tick retries the same interval.
+                syncWarning = L.str("sync.retry", String(failure.code))
+            }
+        }
+    }
+
+    private func applyEventMessages(_ events: SpaceEventPage, page: MessagePage, space: ChatSpace) async {
+        let removed = events.removed
+        MessageHistoryStore.shared.upsertMessages(page.history)
+        var updates = [String: Message]()
+        for var row in page.messages where !removed.contains(row.id) {
+            if row.isFromMe { row.authorName = currentUserDisplayName }
+            else if let sender = row.senderId { row.authorName = nameResolver.displayName(for: sender) }
+            updates[row.id] = messageWithCurrentReactions(row)
+        }
+        for id in removed {
+            reactionLoadTasks[id]?.cancel()
+            reactionCache.removeValue(forKey: id)
+            reactionLoadState.removeValue(forKey: id)
+        }
+        if let index = spaces.firstIndex(where: { $0.id == space.id }), !removed.isEmpty {
+            let pending = spaces[index].unreadMentionIDs.subtracting(removed)
+            spaces[index].unreadMentionIDs = pending
+            defaults.set(Array(pending), forKey: mentionKey(space.id))
+        }
+        for name in Array(threadReplies.keys) {
+            threadReplies[name] = threadReplies[name]?.compactMap { row in
+                removed.contains(row.id) ? nil : updates[row.id] ?? row
+            }
+        }
+        let merged = events.merging(updates, into: messages)
+        if messages != merged { messages = merged }
+        invalidateThreadInfo()
+        MessageCache.shared.set(merged, forSpaceId: space.id)
+        if let index = spaces.firstIndex(where: { $0.id == space.id }), merged.isEmpty {
+            spaces[index].lastMessageTimestamp = nil
+        }
+        if lastKnownIncoming[space.id] == nil {
+            lastKnownIncoming[space.id] = openingTime
+        }
+        await syncIncomingState(merged, for: space.id, notify: !events.created.isEmpty)
+        sortSpaces()
+        await ArchiveStore.shared.removeMessages(removed, spaceId: space.id)
+        await ArchiveStore.shared.merge(spaceId: space.id, spaceName: space.name, messages: Array(updates.values))
     }
 
     /// Stops the current space poll and reaction viewport tracking.
     func stopPolling() {
+        eventTask?.cancel()
+        eventTask = nil
         pollTimer?.invalidate()
         pollTimer = nil
         reactionViewportController.stop()
@@ -740,12 +858,13 @@ class ChatViewModel: NSObject,ObservableObject {
     /// `syncIncomingState`. This is the only background sweep — it covers every
     /// space that is not the currently-open chat (that one is handled by the
     /// 5-second poll in `loadMessages`, which shares the same sink).
-    func refreshUnreadCounts() async {
+    func refreshUnreadCounts(excludingOpen: Bool = false) async {
         PerfBeacon.mark("Bg", phase: "refreshUnreadCounts START", detail: "spaces=\(spaces.count)")
         guard let service = chatService else { return }
         PerfBeacon.start("Bg", phase: "refreshUnreadCounts")
         await withTaskGroup(of: (String, [Message]).self) { group in
             for space in spaces {
+                if excludingOpen && space.id == selectedSpace?.id && pollTimer != nil { continue }
                 group.addTask {
                     do {
                         let page = try await service.fetchMessages(spaceId: space.id, pageSize: 20)
@@ -757,6 +876,8 @@ class ChatViewModel: NSObject,ObservableObject {
                 }
             }
             for await (spaceId, messages) in group {
+                guard service === chatService, !messages.isEmpty else { continue }
+                if excludingOpen && spaceId == selectedSpace?.id { continue }
                 await syncIncomingState(messages, for: spaceId, notify: true)
             }
         }
@@ -926,11 +1047,12 @@ class ChatViewModel: NSObject,ObservableObject {
         }
     }
     
-    /// Starts the 30-second unread-count background refresh.
+    /// Space Events keeps the active feed out of the slower sidebar sweep.
     func startBackgroundRefresh() {
         backgroundTimer?.invalidate()
-        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
-            Task { await self?.refreshUnreadCounts() }
+        let mode = ChatSyncMode.current
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: mode.backgroundInterval, repeats: true) { [weak self] _ in
+            Task { await self?.refreshUnreadCounts(excludingOpen: mode == .spaceEvents) }
         }
     }
 
@@ -1117,6 +1239,7 @@ class ChatViewModel: NSObject,ObservableObject {
                now > (previousTimestamp ?? .distantPast) {
                 sortSpaces()
             }
+            needsInitialPage = false
             let previousSpaceId = lastLoadedSpaceId
             lastLoadedSpaceId = space.id
             if lastLoadedSpaceId != previousSpaceId {
@@ -1369,6 +1492,7 @@ class ChatViewModel: NSObject,ObservableObject {
         threadReadMarks.removeAll()
         invalidateThreadInfo()
         stopPolling()
+        syncWarning = nil
         stopTokenRefreshTimer()
         stopBackgroundRefresh()
         stopSpacesRefresh()
@@ -2183,6 +2307,7 @@ class ChatViewModel: NSObject,ObservableObject {
             guard let self, let service = self.chatService else { return }
             do {
                 let reactions = try await service.fetchReactions(messageId: messageId)
+                try Task.checkCancellation()
                 let durationMs = Int(Date().timeIntervalSince(startTime) * 1000)
 
                 // --- Успешный ответ ---
@@ -2226,7 +2351,7 @@ class ChatViewModel: NSObject,ObservableObject {
                 )
 
                 // Пустой список только после успешного ответа.
-                applyReactions(reactions, to: messageId)
+                applyReactions(reactions, to: messageId, allowEmpty: ChatSyncMode.current == .spaceEvents)
 
                 // Обрабатываем очередь
                 await self.processReactionLoadQueue()
@@ -2642,14 +2767,14 @@ class ChatViewModel: NSObject,ObservableObject {
     /// A message may exist twice: in the top-level feed and in an expanded
     /// thread's reply list. Both copies must be updated, otherwise a reaction
     /// loaded for an older reply is cached but never rendered.
-    private func applyReactions(_ reactions: [MessageReaction], to messageId: String) {
+    private func applyReactions(_ reactions: [MessageReaction], to messageId: String, allowEmpty: Bool = false) {
         let shortId = messageId.suffix(12)
         let normalized = normalizedReactionOwnership(reactions)
         let wasEmpty = reactionCache[messageId]?.isEmpty ?? true
         let countBefore = reactionCache[messageId]?.count ?? 0
 
         // Не заменяем непустые реакции пустыми (например, после отменённого запроса).
-        if !wasEmpty && normalized.isEmpty {
+        if !wasEmpty && normalized.isEmpty && !allowEmpty {
             ReactionDiagnosticsLogger.shared.log(
                 stage: "merge",
                 messageId: messageId,

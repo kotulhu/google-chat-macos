@@ -3,6 +3,7 @@ import UserNotifications
 import AppKit
 
 struct SettingsView: View {
+    @AppStorage(ChatSyncMode.key) private var syncMode = ChatSyncMode.polling
     @ObservedObject private var config = ConfigManager.shared
 
     /// Current permission as reported by the system, refreshed when the window
@@ -31,6 +32,15 @@ struct SettingsView: View {
             Text(L.str("settings.oauth.note"))
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            Picker(L.str("sync.mode"), selection: $syncMode) {
+                Text("Polling").tag(ChatSyncMode.polling)
+                Text("Space Events").tag(ChatSyncMode.spaceEvents)
+            }
+            Text(L.str(syncMode == .spaceEvents ? "sync.events" : "sync.poll"))
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             feedFontSection
             notificationSection

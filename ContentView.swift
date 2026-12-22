@@ -35,6 +35,7 @@ final class WindowHeightObserver: ObservableObject {
 /// interface as soon as authentication succeeds.
 struct ContentView: View {
     @StateObject private var authManager = GoogleAuthManager()
+    @AppStorage(ChatSyncMode.key) private var syncMode = ChatSyncMode.polling
     @StateObject private var chatVM = ChatViewModel()
     @State private var newMessageText = ""
     @State private var isAuthenticating = false
@@ -204,6 +205,9 @@ struct ContentView: View {
     var mainChatView: some View {
         NavigationSplitView {
             VStack(spacing: 0) {
+                if let warning = chatVM.syncWarning {
+                    Text(warning).font(.caption).foregroundStyle(.orange).padding(6)
+                }
                 HStack {
                     Image(systemName: "magnifyingglass")
                         .foregroundColor(.secondary)
@@ -314,6 +318,7 @@ struct ContentView: View {
             .sheet(isPresented: $isCreateChatOpen) {
                 CreateChatView(chatVM: chatVM)
             }
+            .onChange(of: syncMode) { _, _ in chatVM.changeSyncMode() }
             .onChange(of: chatVM.selectedSpace?.id) { _ in
                 if let space = chatVM.selectedSpace {
                     chatVM.stopPolling()

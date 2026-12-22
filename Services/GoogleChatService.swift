@@ -242,6 +242,18 @@ class GoogleChatService {
         let (data, _) = try await authorizedData(for: request)
         PerfBeacon.end("Net", phase: "fetchMessages:network", detail: "bytes=\(data.count)")
         
+        return try decodeMessages(data, spaceId: spaceId)
+    }
+
+    func fetchSpaceEvents(space: String, window: EventWindow, until: Date) async throws -> (SpaceEventPage, MessagePage) {
+        let request = try window.request(base: baseURL, space: space, until: until)
+        let (data, response) = try await authorizedData(for: request)
+        try validateHTTPResponse(response, data: data, domain: "SpaceEvents")
+        let page = try SpaceEventPage(data: data, space: space, ignoring: window.recent.union(window.current))
+        return (page, try decodeMessages(page.messageData, spaceId: space))
+    }
+
+    private func decodeMessages(_ data: Data, spaceId: String) throws -> MessagePage {
         struct MessagesResponse: Decodable {
             let messages: [MessageItem]?
             let nextPageToken: String?

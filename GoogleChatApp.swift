@@ -46,9 +46,7 @@ struct ChatSandboxApp: App {
                 }
             }
             CommandGroup(replacing: .appSettings) {
-                Button(L.str("settings")) {
-                    NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
-                }
+                SettingsLink { Text(L.str("settings")) }
                 .keyboardShortcut(",", modifiers: .command)
             }
             #if DEBUG

@@ -48,7 +48,9 @@ final class ViewportRefreshController {
     }
 
     func start() {
-        stop()
+        forceRefreshTimer?.invalidate()
+        forceRefreshTimer = nil
+        guard ChatSyncMode.current == .polling else { return }
         forceRefreshTimer = Timer.scheduledTimer(withTimeInterval: forceRefreshInterval, repeats: true) { [weak self] _ in
             guard let self else { return }
             Task { await self.forceRefreshVisible() }
