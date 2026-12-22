@@ -6,6 +6,7 @@ struct ChatSpace: Identifiable, Hashable {
     let type: SpaceType
     let lastMessage: String?
     var unreadCount: Int = 0
+    var unreadMentionIDs: Set<String> = []
     var lastReadTimestamp: Date? = nil
     var lastMessageTimestamp: Date? = nil
     var isPinned: Bool = false

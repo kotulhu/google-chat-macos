@@ -39,6 +39,8 @@ public enum RussianStrings {
         "delete": "Удалить",
         "save": "Сохранить",
         "edit.placeholder": "Редактировать сообщение...",
+        "feed.newMessages": "Новые сообщения",
+        "mention.you": "Вас упомянули",
         "jump.unread.hint": "К последнему сообщению",
 
         // Member management

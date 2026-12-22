@@ -67,33 +67,29 @@ struct AttachmentView: View {
         }
     }
 
-    /// Loads the preview image from cache or its thumbnail (or full) URL,
-    /// decoding off the main thread.
+    /// Loads the preview image via unified ImagePipeline (ImageIO thumbnail, decoded
+    /// off-main, pixel-cost memory cache). Original bytes stored on disk for reuse.
     private func loadImage() async {
         guard let loadURL = attachment.thumbnailURL ?? attachment.url else {
-            print("No URL to load")
             return
         }
         let cacheKey = attachment.resourceName ?? loadURL.absoluteString
-        let data: Data
-        if let cached = AttachmentCache.shared.get(forKey: cacheKey) {
-            data = cached
-        } else {
-            do {
-                let (fetched, _) = try await URLSession.shared.data(from: loadURL)
-                data = fetched
-                AttachmentCache.shared.set(data, forKey: cacheKey)
-                await archiveMedia(data)
-            } catch {
-                print("Failed to load image: \(error)")
-                return
-            }
+        let maxPixel = 960
+        if let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel) {
+            decodedImage = preview.image
+            return
         }
-        let box = await Task.detached(priority: .utility) {
-            NSImage(data: data).map { SendableAttachmentImage(image: $0) }
-        }.value
-        if let image = box?.image {
-            decodedImage = image
+        do {
+            let (fetched, _) = try await URLSession.shared.data(from: loadURL)
+            if Task.isCancelled { return }
+            await archiveMedia(fetched)
+            if let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel, originalData: fetched) {
+                decodedImage = preview.image
+            }
+        } catch {
+            if !Task.isCancelled {
+                print("Failed to load image: \(error)")
+            }
         }
     }
 

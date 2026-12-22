@@ -152,6 +152,7 @@ struct Message: Identifiable, Equatable, Codable {
     let text: String
     var authorName: String
     let isFromMe: Bool
+    let mentionsMe: Bool
     let timestamp: Date
     var attachments: [Attachment] = []
     /// GIF из встроенного выбора (`attachedGifs[]`). Output-only поле API.
@@ -206,6 +207,7 @@ struct Message: Identifiable, Equatable, Codable {
         text: String,
         authorName: String,
         isFromMe: Bool,
+        mentionsMe: Bool = false,
         timestamp: Date,
         attachments: [Attachment] = [],
         attachedGifs: [AttachedGif] = [],
@@ -223,6 +225,7 @@ struct Message: Identifiable, Equatable, Codable {
         self.text = text
         self.authorName = authorName
         self.isFromMe = isFromMe
+        self.mentionsMe = !isFromMe && mentionsMe
         self.timestamp = timestamp
         self.attachments = attachments
         self.attachedGifs = attachedGifs
@@ -242,6 +245,7 @@ struct Message: Identifiable, Equatable, Codable {
         id = try container.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
         text = try container.decode(String.self, forKey: .text)
         authorName = try container.decode(String.self, forKey: .authorName)
+        mentionsMe = try container.decodeIfPresent(Bool.self, forKey: .mentionsMe) ?? false
         isFromMe = try container.decode(Bool.self, forKey: .isFromMe)
         timestamp = try container.decode(Date.self, forKey: .timestamp)
         attachments = try container.decodeIfPresent([Attachment].self, forKey: .attachments) ?? []
@@ -261,6 +265,7 @@ struct Message: Identifiable, Equatable, Codable {
         lhs.id == rhs.id &&
         lhs.text == rhs.text &&
         lhs.authorName == rhs.authorName &&
+        lhs.mentionsMe == rhs.mentionsMe &&
         lhs.isFromMe == rhs.isFromMe &&
         lhs.timestamp == rhs.timestamp &&
         lhs.attachments == rhs.attachments &&
@@ -278,6 +283,7 @@ struct Message: Identifiable, Equatable, Codable {
         case id
         case text
         case authorName
+        case mentionsMe
         case isFromMe
         case timestamp
         case attachments

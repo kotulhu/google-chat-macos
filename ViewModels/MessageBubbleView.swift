@@ -82,7 +82,13 @@ struct MessageBubbleView: View {
                 }
                 
 
-if let forwarded = message.forwardedMessage {
+                if message.mentionsMe {
+                    Label(L.str("mention.you"), systemImage: "at")
+                        .font(.caption.bold())
+                        .foregroundStyle(.purple)
+                }
+
+                if let forwarded = message.forwardedMessage {
                     forwardedBlock(forwarded)
                 } else if let quoted = message.quotedMessage {
                     quotedBlock(quoted)
@@ -109,7 +115,7 @@ if let forwarded = message.forwardedMessage {
                         .textSelection(.enabled)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
-                        .background(message.isFromMe ? Color.blue.opacity(0.6) : Color(NSColor.controlBackgroundColor))
+                        .background(message.isFromMe ? Color.blue.opacity(0.6) : message.mentionsMe ? Color.purple.opacity(0.19) : Color(NSColor.controlBackgroundColor))
                         .cornerRadius(16)
                         // Re-measure the wrapped height whenever the bubble's
                         // width changes. Without this, after the window narrows
@@ -961,37 +967,52 @@ struct AttachmentRow: View {
         return box?.image
     }
 
-    /// Loads the attachment image: hits the memory/disk cache first, otherwise
-    /// downloads and decodes the bytes, keeping the decode off the main actor.
+    /// Loads an image preview via unified ImagePipeline (ImageIO thumbnail, decoded
+    /// in background, cached by pixel cost). Falls back to legacy full decode only
+    /// when thumbnail creation fails.
     private func loadImage() async {
         let cacheKey = imageCacheKey
-        if let cachedData = ImageCache.shared.get(forKey: cacheKey) {
-            PerfBeacon.start("Image", phase: "nsImageDecode")
-            let decoded = await decodeImage(cachedData)
-            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "cacheHit, bytes=\(cachedData.count)")
-            if let decoded {
-                rememberDimensions(from: cachedData, decodedImage: decoded, forKey: cacheKey)
-                await MainActor.run {
-                    self.decodedImage = decoded
-                    self.isLoading = false
-                }
-            } else {
-                await MainActor.run {
-                    self.isLoading = false
-                }
+        let maxPixel = max(960, Int(max(reservedDisplaySize.width, reservedDisplaySize.height) * 2))
+
+        // Fast path: memory/disk preview cache.
+        if let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel) {
+            if Task.isCancelled { return }
+            let pixel = preview.pixelSize
+            if pixel.width > 0, pixel.height > 0 {
+                ImageDimensions.shared.store(pixel, forKey: cacheKey, kind: attachment.isGif ? "gif" : "image")
+            }
+            await MainActor.run {
+                self.decodedImage = preview.image
+                self.isLoading = false
             }
             return
         }
-        
+
         PerfBeacon.start("Image", phase: "loadImageData")
         do {
             let data = try await loadImageData()
-            PerfBeacon.end("Image", phase: "loadImageData", detail: "bytes=\(data.count), key=\(cacheKey)")
+            PerfBeacon.end("Image", phase: "loadImageData", detail: "bytes=\(data.count)")
             if Task.isCancelled { return }
+
+            // Keep original on disk for Quick Look / re-decode; decode thumbnail via ImageIO.
+            let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel, originalData: data)
+            if let preview {
+                let pixel = preview.pixelSize
+                if pixel.width > 0, pixel.height > 0 {
+                    ImageDimensions.shared.store(pixel, forKey: cacheKey, kind: attachment.isGif ? "gif" : "image")
+                }
+                await MainActor.run {
+                    self.decodedImage = preview.image
+                    self.isLoading = false
+                }
+                return
+            }
+
+            // Fallback for formats ImageIO thumbnail can't handle.
             ImageCache.shared.set(data, forKey: cacheKey)
             PerfBeacon.start("Image", phase: "nsImageDecode")
             let decoded = await decodeImage(data)
-            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "network, bytes=\(data.count)")
+            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "fallback bytes=\(data.count)")
             if let decoded {
                 rememberDimensions(from: data, decodedImage: decoded, forKey: cacheKey)
                 await MainActor.run {
@@ -999,17 +1020,13 @@ struct AttachmentRow: View {
                     self.isLoading = false
                 }
             } else {
-                await MainActor.run {
-                    self.isLoading = false
-                }
+                await MainActor.run { self.isLoading = false }
             }
         } catch {
             PerfBeacon.end("Image", phase: "loadImageData", detail: "ERROR \(error.localizedDescription)")
             if Task.isCancelled { return }
             print("❌ Failed to load image: \(error)")
-            await MainActor.run {
-                self.isLoading = false
-            }
+            await MainActor.run { self.isLoading = false }
         }
     }
 

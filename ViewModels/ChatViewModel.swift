@@ -11,7 +11,12 @@ class ChatViewModel: NSObject,ObservableObject {
     /// Messages of the currently selected space.
     @Published var messages: [Message] = []
     /// The currently open chat.
-    @Published var selectedSpace: ChatSpace?
+    @Published var selectedSpace: ChatSpace? {
+        didSet {
+            if oldValue?.id != selectedSpace?.id { readyFeedID = nil }
+        }
+    }
+    @Published private(set) var readyFeedID: String?
     @Published var isLoading = false
     /// True while a message upload/send is in progress; used to disable the
     /// input field so duplicate sends cannot occur.
@@ -762,12 +767,42 @@ class ChatViewModel: NSObject,ObservableObject {
 
     /// Counts the incoming messages that arrived after the persisted read mark.
     /// Without a read mark yet, a space with an incoming newest message shows 1.
-    private func unreadCount(from messages: [Message], spaceId: String) -> Int {
+    private func mentionKey(_ spaceId: String) -> String {
+        "unreadMentions.\(currentUserId).\(spaceId)"
+    }
+
+    // A newer visible row can advance the space timestamp past a collapsed reply.
+    // Keep those mentions until their own row is seen, even across short polls.
+    private func reconcileMentions(_ batch: [Message], index: Int, seen: String? = nil) {
+        let spaceId = spaces[index].id
+        let key = mentionKey(spaceId)
+        let stored = Set(defaults.stringArray(forKey: key) ?? [])
+        var pending = stored
+        let mark = loadLastReadTimestamp(for: spaceId) ?? .distantPast
+        for row in batch {
+            if !row.mentionsMe {
+                pending.remove(row.id)
+            } else if row.timestamp > mark {
+                pending.insert(row.id)
+            }
+        }
+        if let seen { pending.remove(seen) }
+        if spaces[index].unreadMentionIDs != pending {
+            spaces[index].unreadMentionIDs = pending
+        }
+        if pending != stored {
+            defaults.set(Array(pending), forKey: key)
+        }
+    }
+
+    private func unreadCount(from messages: [Message], index: Int) -> Int {
+        let spaceId = spaces[index].id
+        let pending = spaces[index].unreadMentionIDs
         let incoming = messages.filter { !$0.isFromMe }
         guard let lastRead = loadLastReadTimestamp(for: spaceId) else {
-            return incoming.isEmpty ? 0 : 1
+            return max(pending.count, incoming.isEmpty ? 0 : 1)
         }
-        return incoming.filter { $0.timestamp > lastRead }.count
+        return pending.count + incoming.filter { $0.timestamp > lastRead && !pending.contains($0.id) }.count
     }
 
     private func threadReadKey(spaceId: String, threadName: String) -> String {
@@ -860,7 +895,13 @@ class ChatViewModel: NSObject,ObservableObject {
 
         // Arriving messages are unread by definition, so the dot can never be
         // zero while their popup is on screen.
-        var count = unreadCount(from: messages, spaceId: spaceId)
+        reconcileMentions(messages, index: index)
+        // A short background poll must not truncate the open feed's unread count.
+        var fullBatch = messages
+        if messagesSpaceId == spaceId, let oldest = messages.last?.timestamp {
+            fullBatch += self.messages.filter { $0.timestamp < oldest }
+        }
+        var count = unreadCount(from: fullBatch, index: index)
         if isArrival {
             count = max(count, 1)
         }
@@ -987,21 +1028,37 @@ class ChatViewModel: NSObject,ObservableObject {
 
         do {
             PerfBeacon.start("Lenta", phase: "fetch")
-            let page = try await service.fetchMessages(spaceId: space.id)
+            var page = try await service.fetchMessages(spaceId: space.id)
+            var fetchedMessages = page.messages
+            MessageHistoryStore.shared.upsertMessages(page.history)
+            // Follow the server cursor, since the disk snapshot can contain gaps.
+            if readyFeedID != space.id, let mark = loadLastReadTimestamp(for: space.id) {
+                var visited = Set<String>()
+                while !page.messages.contains(where: { !$0.isThreadReply && $0.timestamp <= mark }),
+                      let token = page.nextPageToken, !token.isEmpty, visited.insert(token).inserted {
+                    guard selectedSpace?.id == space.id, messageLoadGeneration[space.id] == generation,
+                          !Task.isCancelled else { return }
+                    do {
+                        page = try await service.fetchMessages(spaceId: space.id, pageToken: token)
+                        MessageHistoryStore.shared.upsertMessages(page.history)
+                        fetchedMessages.append(contentsOf: page.messages)
+                    } catch {
+                        errorMessage = L.str("err.load.previous", error.localizedDescription)
+                        break
+                    }
+                }
+            }
             guard messageLoadGeneration[space.id] == generation,
                   selectedSpace?.id == space.id else {
                 return
             }
-            let fetchedMessages = page.messages
-            messagesPageToken = page.nextPageToken
-            let nextHasMore = page.nextPageToken != nil
+            if readyFeedID != space.id || self.messages.isEmpty {
+                messagesPageToken = page.nextPageToken
+            }
+            let nextHasMore = messagesPageToken != nil
             if hasMoreMessages != nextHasMore {
                 hasMoreMessages = nextHasMore
             }
-            if isLoadingPreviousMessages {
-                isLoadingPreviousMessages = false
-            }
-            MessageHistoryStore.shared.upsertMessages(page.history)
             PerfBeacon.end("Lenta", phase: "fetch", detail: "count=\(fetchedMessages.count)")
             if accessToken != service.currentAccessToken {
                 accessToken = service.currentAccessToken
@@ -1107,10 +1164,13 @@ class ChatViewModel: NSObject,ObservableObject {
             if !sniffRequests.isEmpty {
                 Task { await MediaDimensionSniffer.shared.enqueue(sniffRequests) }
             }
-            let cachedCount = merged.count
-            PerfBeacon.start("Lenta", phase: "cacheWrite")
-            MessageCache.shared.set(merged, forSpaceId: space.id) {
-                PerfBeacon.end("Lenta", phase: "cacheWrite", detail: "count=\(cachedCount)")
+            // Skip expensive encode+write when poll produced no changes.
+            if mergedChanged {
+                let cachedCount = merged.count
+                PerfBeacon.start("Lenta", phase: "cacheWrite")
+                MessageCache.shared.set(merged, forSpaceId: space.id) {
+                    PerfBeacon.end("Lenta", phase: "cacheWrite", detail: "count=\(cachedCount)")
+                }
             }
 
         } catch {
@@ -1123,6 +1183,7 @@ class ChatViewModel: NSObject,ObservableObject {
         }
         guard messageLoadGeneration[space.id] == generation,
               selectedSpace?.id == space.id else { return }
+        if readyFeedID != space.id { readyFeedID = space.id }
         await ArchiveStore.shared.merge(spaceId: space.id, spaceName: space.name, messages: messages)
         PerfBeacon.end("Lenta", phase: "loadMessages", detail: space.name)
     }
@@ -1201,6 +1262,7 @@ class ChatViewModel: NSObject,ObservableObject {
 
         do {
             let page = try await service.fetchMessages(spaceId: space.id, pageToken: pageToken)
+            guard selectedSpace?.id == space.id, messagesSpaceId == space.id else { return }
             MessageHistoryStore.shared.upsertMessages(page.history)
             let existingIds = Set(messages.map(\.id))
             var older = page.messages.filter { !existingIds.contains($0.id) }
@@ -1224,6 +1286,7 @@ class ChatViewModel: NSObject,ObservableObject {
             
             // A poll may have merged some of these messages while names were
             // resolving, so de-duplicate against the current feed again.
+            guard selectedSpace?.id == space.id, messagesSpaceId == space.id else { return }
             var seen = Set(messages.map(\.id))
             let unique = older
                 .filter { seen.insert($0.id).inserted }
@@ -3171,20 +3234,22 @@ class ChatViewModel: NSObject,ObservableObject {
     
     /// Persists the last-read timestamp for a space and updates the unread badge.
     func markMessageAsRead(_ message: Message, in spaceId: String) {
-        guard !message.isFromMe else { return }
+        guard selectedSpace?.id == spaceId, readyFeedID == spaceId, !message.isFromMe else { return }
 
         markThreadReplyAsRead(message, in: spaceId)
         
         let currentLastRead = loadLastReadTimestamp(for: spaceId)
-        if let currentLastRead, message.timestamp <= currentLastRead {
+        if let currentLastRead, message.timestamp <= currentLastRead, !message.mentionsMe {
             return
         }
         
-        saveLastReadTimestamp(for: spaceId, date: message.timestamp)
+        let mark = max(currentLastRead ?? .distantPast, message.timestamp)
+        saveLastReadTimestamp(for: spaceId, date: mark)
         
         if let index = spaces.firstIndex(where: { $0.id == spaceId }) {
-            spaces[index].lastReadTimestamp = message.timestamp
-            spaces[index].unreadCount = unreadCount(from: messages, spaceId: spaceId)
+            spaces[index].lastReadTimestamp = mark
+            reconcileMentions([], index: index, seen: message.id)
+            spaces[index].unreadCount = unreadCount(from: messages, index: index)
         }
         updateDockBadge()
     }
@@ -3192,11 +3257,10 @@ class ChatViewModel: NSObject,ObservableObject {
     /// Stores a space's last-read timestamp in UserDefaults.
     func saveLastReadTimestamp(for spaceId: String, date: Date) {
         defaults.set(date, forKey: lastReadKeyPrefix + spaceId)
-        print("DEBUG: mapping saved: \(directChatUserMapping)")
     }
 
     /// Loads a space's persisted last-read timestamp.
-    private func loadLastReadTimestamp(for spaceId: String) -> Date? {
+    func loadLastReadTimestamp(for spaceId: String) -> Date? {
         return defaults.object(forKey: lastReadKeyPrefix + spaceId) as? Date
     }
 
@@ -3211,6 +3275,8 @@ class ChatViewModel: NSObject,ObservableObject {
         saveLastReadTimestamp(for: spaceId, date: now)
         if let index = spaces.firstIndex(where: { $0.id == spaceId }) {
             spaces[index].lastReadTimestamp = now
+            spaces[index].unreadMentionIDs = []
+            defaults.removeObject(forKey: mentionKey(spaceId))
             spaces[index].unreadCount = 0
         }
         updateDockBadge()
@@ -3240,7 +3306,8 @@ class ChatViewModel: NSObject,ObservableObject {
         saveLastReadTimestamp(for: spaceId, date: mark)
         if let index = spaces.firstIndex(where: { $0.id == spaceId }) {
             spaces[index].lastReadTimestamp = mark
-            spaces[index].unreadCount = page.messages.filter { !$0.isFromMe && $0.timestamp > mark }.count
+            reconcileMentions(page.messages, index: index)
+            spaces[index].unreadCount = unreadCount(from: page.messages, index: index)
         }
         updateDockBadge()
         await pushSpaceReadState(spaceId: spaceId, lastRead: mark)
@@ -3287,7 +3354,8 @@ class ChatViewModel: NSObject,ObservableObject {
             preview = ""
         }
         let body = preview.isEmpty ? author : "\(author): \(preview)"
-        Task { await LocalNotifier.post(title: space.name, body: body, spaceId: space.id) }
+        let title = message.mentionsMe ? "@ " + L.str("mention.you") + " · " + space.name : space.name
+        Task { await LocalNotifier.post(title: title, body: body, spaceId: space.id) }
     }
     
     /// Opens the chat of a space; used when the user clicks a notification.
@@ -3389,6 +3457,7 @@ class ChatViewModel: NSObject,ObservableObject {
                     updated.lastReadTimestamp = old.lastReadTimestamp
                     updated.lastMessageTimestamp = old.lastMessageTimestamp
                     updated.unreadCount = old.unreadCount
+                    updated.unreadMentionIDs = old.unreadMentionIDs
                 }
                 return updated
             }

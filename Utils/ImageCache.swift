@@ -20,17 +20,14 @@ import SwiftUI
     /// Returns cached data (memory first, then disk), or nil on a full miss.
     func get(forKey key: String) -> Data? {
         if let data = cache.object(forKey: key as NSString) as? Data {
-            print("📎 Attachment cache memory hit: \(key)")
             return data
         }
-        
+
         let fileURL = diskURL(forKey: key)
         guard let data = try? Data(contentsOf: fileURL) else {
-            print("📎 Attachment cache miss: \(key)")
             return nil
         }
-        
-        print("📎 Attachment cache disk hit: \(key)")
+
         cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
         return data
     }

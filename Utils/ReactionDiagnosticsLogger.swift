@@ -47,11 +47,10 @@ final class ReactionDiagnosticsLogger {
     private(set) var isEnabled: Bool = false
 
     private init() {
-        #if DEBUG
-        let defaultEnabled = true
-        #else
+        // Disabled by default (even in Debug) because per-message merge logging is
+        // very high-volume and was a major disk-write source. Enable from Debug menu
+        // / UserDefaults key "reactionDiagnosticsEnabled" when investigating.
         let defaultEnabled = false
-        #endif
         if UserDefaults.standard.object(forKey: "reactionDiagnosticsEnabled") == nil {
             // Key never set: use the build-config default.
             isEnabled = defaultEnabled

@@ -38,6 +38,8 @@ public enum EnglishStrings {
         "delete": "Delete",
         "save": "Save",
         "edit.placeholder": "Edit message...",
+        "feed.newMessages": "New messages",
+        "mention.you": "You were mentioned",
         "jump.unread.hint": "Jump to latest message",
 
         // Member management

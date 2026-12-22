@@ -214,6 +214,7 @@ actor FeedPipeline {
             hasher.combine(message.isThreadReply)
             hasher.combine(message.threadName ?? "")
             hasher.combine(message.isFromMe)
+            hasher.combine(message.mentionsMe)
             hasher.combine(message.timestamp.timeIntervalSinceReferenceDate.bitPattern)
             hasher.combine(reactionsDigest(for: message.reactions))
             hasher.combine(message.attachments.count)

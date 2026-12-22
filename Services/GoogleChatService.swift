@@ -247,7 +247,17 @@ class GoogleChatService {
             let nextPageToken: String?
         }
         
+        struct Annotation: Decodable {
+            struct Mention: Decodable {
+                struct User: Decodable { let name: String? }
+                let user: User?
+            }
+            let userMention: Mention?
+        }
+
         struct MessageItem: Decodable {
+            let annotations: [Annotation]?
+            let formattedText: String?
             let name: String
             let text: String?
             let sender: Sender?
@@ -440,11 +450,16 @@ class GoogleChatService {
             // раньше такое сообщение отбрасывалось и пузырь не рисовался.
             guard !text.isEmpty || !attachments.isEmpty || !attachedGifs.isEmpty || forwardedMessage != nil else { return nil }
 
+            let mentionsMe = currentUserId.map { id in
+                !id.isEmpty && (msg.annotations?.contains { $0.userMention?.user?.name == id } == true
+                    || text.contains("<\(id)>") || msg.formattedText?.contains("<\(id)>") == true)
+            } ?? false
             return Message(
                 id: msg.name,
                 text: text,
                 authorName: senderName,
                 isFromMe: isFromMe,
+                mentionsMe: mentionsMe,
                 timestamp: timestamp,
                 attachments: attachments,
                 attachedGifs: attachedGifs,

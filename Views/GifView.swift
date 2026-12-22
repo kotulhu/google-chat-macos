@@ -1,8 +1,36 @@
 import SwiftUI
 import AppKit
+import ImageIO
 
 /// Обёртка для переноса NSImage между потоками (NSImage не Sendable).
 private struct SendableImage: @unchecked Sendable { let image: NSImage }
+
+private enum GifDecode {
+    /// Rough decoded-size estimate: frames * width * height * 4.
+    static func estimatedDecodedBytes(data: Data) -> Int {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return 0 }
+        let count = max(CGImageSourceGetCount(src), 1)
+        guard let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return 0 }
+        let w = (props[kCGImagePropertyPixelWidth] as? Int) ?? 0
+        let h = (props[kCGImagePropertyPixelHeight] as? Int) ?? 0
+        return count * max(w, 0) * max(h, 0) * 4
+    }
+
+    static func firstFrameImage(data: Data, maxPixel: Int) -> NSImage? {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(1, maxPixel)
+        ]
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        let img = NSImage(size: NSSize(width: cg.width, height: cg.height))
+        img.addRepresentation(rep)
+        return img
+    }
+}
 
 /// NSImageView с включённой анимацией GIF. `animates = false` показывает
 /// первый кадр — используется, когда сообщение ушло из viewport.
@@ -112,9 +140,18 @@ struct GifView: View {
                 loadError = true
                 return
             }
-            // Декодирование NSImage — вне главного потока.
-            let box = await Task.detached(priority: .utility) {
-                NSImage(data: data).map { SendableImage(image: $0) }
+            // Decode off-main. Large GIFs (>~40MB decoded) get static first frame to
+            // avoid holding all frames in memory. Small GIFs keep animated NSImage.
+            let estimatedBytes = GifDecode.estimatedDecodedBytes(data: data)
+            let maxPixel = 960
+            let box: SendableImage? = await Task.detached(priority: .utility) {
+                autoreleasepool {
+                    if estimatedBytes > 40 * 1024 * 1024 {
+                        return GifDecode.firstFrameImage(data: data, maxPixel: maxPixel).map { SendableImage(image: $0) }
+                    }
+                    // Small GIF: keep animated playback (AppKit decodes frames).
+                    return NSImage(data: data).map { SendableImage(image: $0) }
+                }
             }.value
             guard let decoded = box?.image else {
                 loadError = true

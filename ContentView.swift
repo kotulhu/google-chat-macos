@@ -259,12 +259,13 @@ struct ContentView: View {
                                 }
                                 Spacer()
                                 if space.unreadCount > 0 {
-                                    Text("\(space.unreadCount)")
+                                    let personal = !space.unreadMentionIDs.isEmpty
+                                    Text((personal ? "@ " : "") + String(space.unreadCount))
                                         .font(.caption)
                                         .padding(6)
-                                        .background(Color.red)
+                                        .background(personal ? Color.purple : Color.red)
                                         .foregroundColor(.white)
-                                        .clipShape(Circle())
+                                        .clipShape(Capsule())
                                 }
                             }
                             .contentShape(Rectangle())
@@ -313,18 +314,18 @@ struct ContentView: View {
             .sheet(isPresented: $isCreateChatOpen) {
                 CreateChatView(chatVM: chatVM)
             }
-            .onChange(of: chatVM.selectedSpace) { newSpace in
-                if let space = newSpace {
+            .onChange(of: chatVM.selectedSpace?.id) { _ in
+                if let space = chatVM.selectedSpace {
                     chatVM.stopPolling()
                     chatVM.isLoading = true
                     chatVM.messages = []
                     chatVM.currentSpaceMembers = []
                     Task {
                         await chatVM.loadMessages(for: space)
+                        guard chatVM.selectedSpace?.id == space.id else { return }
                         await chatVM.loadMembers(for: space.id)
-                        await MainActor.run {
-                            chatVM.startPolling(for: space)
-                        }
+                        guard chatVM.selectedSpace?.id == space.id else { return }
+                        chatVM.startPolling(for: space)
                     }
                 } else {
                     chatVM.stopPolling()
@@ -380,6 +381,9 @@ struct ChatDetailView: View {
     @State private var feedAnchor = FeedViewportAnchorController()
     @StateObject private var feedScrollBridge = FeedScrollBridge()
     @State private var pinFeedToBottom = true
+    @State private var positioned = false
+    @State private var firstUnreadID: String?
+    @State private var openingLayout = FeedLayoutSnapshot()
 #if DEBUG
     /// Mirrors the Debug-menu strategy switch so it applies without relaunch.
     @AppStorage(FeedScrollMode.defaultsKey) private var feedScrollMode: String = FeedScrollMode.newRules.rawValue
@@ -523,6 +527,36 @@ struct ChatDetailView: View {
         }
     }
 
+    // Freeze the boundary for this visit. New receipts and polls only update the count.
+    @MainActor private func restoreReadingPosition(_ proxy: ScrollViewProxy) async {
+        guard !positioned, chatVM.readyFeedID == space.id, !chatVM.messages.isEmpty else { return }
+        let boundary = ReadingBoundary(newestFirst: chatVM.conversationMessages,
+                                       lastRead: chatVM.loadLastReadTimestamp(for: space.id))
+        firstUnreadID = boundary.firstUnread
+        var target = boundary.lastRead ?? firstUnreadID ?? Self.feedBottomID
+        // LazyVStack estimates offscreen heights. Verify the actual row after layout.
+        for delay in [0, 60, 120, 180, 240] {
+            try? await Task.sleep(for: .milliseconds(delay))
+            guard !Task.isCancelled, chatVM.selectedSpace?.id == space.id else { return }
+            if feedScrollBridge.isUserOrInertialScrolling { break }
+            let viewport = openingLayout.viewport
+            if delay > 0, viewport.height > 0 {
+                if let firstUnreadID {
+                    if let frame = openingLayout.frames[firstUnreadID],
+                       frame.minY >= viewport.minY - 1, frame.minY < viewport.maxY - 32 { break }
+                    // The previous message may itself be taller than the window.
+                    if openingLayout.frames[target]?.intersects(viewport) == true {
+                        target = firstUnreadID
+                    }
+                } else if openingLayout.frames[target]?.intersects(viewport) == true { break }
+            }
+            feedAnchor.beginProgrammaticScroll()
+            proxy.scrollTo(target, anchor: target == Self.feedBottomID ? .bottom : .top)
+        }
+        positioned = true
+        openingLayout = FeedLayoutSnapshot()
+    }
+
     /// The scrolling message list with lazy-name rendering and the loading
     /// preloader overlay.
     private var messageList: some View {
@@ -533,6 +567,15 @@ struct ChatDetailView: View {
                     topHistoryBar
                     ForEach(chatVM.conversationMessages.reversed()) { message in
                         VStack(alignment: .leading, spacing: 4) {
+                            if message.id == firstUnreadID {
+                                HStack {
+                                    Rectangle().frame(height: 1)
+                                    Text(L.str("feed.newMessages")).font(.caption.bold()).fixedSize()
+                                    Rectangle().frame(height: 1)
+                                }
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.vertical, 8)
+                            }
                             messageRow(message, proxy: proxy, memberAvatars: memberAvatars)
                             if chatVM.isThreadExpanded(message.threadName) {
                                 threadRepliesView(for: message, proxy: proxy, memberAvatars: memberAvatars)
@@ -552,9 +595,17 @@ struct ChatDetailView: View {
                 .background(FeedScrollObserver(bridge: feedScrollBridge).frame(width: 0, height: 0))
             }
             .defaultScrollAnchor(.bottom)
+            .opacity(positioned || chatVM.messages.isEmpty ? 1 : 0)
+            .task(id: chatVM.readyFeedID == space.id && !chatVM.messages.isEmpty) {
+                await restoreReadingPosition(proxy)
+            }
             .feedViewportReporter()
             .coordinateSpace(name: FeedCoordinateSpace.name)
             .onPreferenceChange(FeedLayoutKey.self) { snapshot in
+                guard positioned else {
+                    openingLayout = snapshot
+                    return
+                }
                 feedAnchor.handle(snapshot, proxy: proxy)
                 let pinned = feedAnchor.isPinnedToBottom
                 if pinFeedToBottom != pinned {
@@ -599,7 +650,7 @@ struct ChatDetailView: View {
             }
             .onChange(of: chatVM.conversationMessages) { _ in
                 PerfBeacon.mark("Render", phase: "messagesChanged", detail: "count=\(chatVM.messages.count)")
-                if pinFeedToBottom {
+                if positioned && pinFeedToBottom {
                     // New rules: never programmatic scroll during user scroll/inertia.
                     if FeedScrollMode.current() == .newRules && feedScrollBridge.isUserOrInertialScrolling {
 #if DEBUG
@@ -982,9 +1033,9 @@ struct ChatDetailView: View {
             nameResolver: chatVM.nameResolver,
             memberAvatarURLs: memberAvatars
         )
-        .onAppear {
+        .modifier(MessageReadObserver(enabled: positioned, messageID: message.id) {
             chatVM.markMessageAsRead(message, in: space.id)
-        }
+        })
     }
 
     /// The replies of a thread, rendered nested under their root and indented,
@@ -1452,5 +1503,44 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
                 selectedFiles = panel.urls
             }
         }
+    }
+}
+
+private struct MessageReadObserver: ViewModifier {
+    let enabled: Bool
+    let messageID: String
+    let read: () -> Void
+    @Environment(\.scenePhase) private var phase
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: Bool.self) { proxy in
+                guard let viewport = proxy.bounds(of: .scrollView), proxy.size.height > 0 else { return false }
+                let row = CGRect(origin: .zero, size: proxy.size)
+                return viewport.intersection(row).height >= min(40, row.height * 0.6)
+            } action: { visible = $0 }
+            .task(id: enabled && visible && phase == .active ? messageID : nil) {
+                guard enabled, visible, phase == .active else { return }
+                // Ignore transient rows while positioning or scrolling quickly.
+                try? await Task.sleep(for: .milliseconds(350))
+                guard !Task.isCancelled else { return }
+                read()
+            }
+    }
+}
+
+private struct ReadingBoundary {
+    let lastRead: String?
+    let firstUnread: String?
+
+    init(newestFirst rows: [Message], lastRead mark: Date?) {
+        guard let mark, let first = rows.last(where: { !$0.isFromMe && $0.timestamp > mark }) else {
+            lastRead = nil
+            firstUnread = nil
+            return
+        }
+        firstUnread = first.id
+        lastRead = rows.first(where: { $0.timestamp <= mark })?.id
     }
 }
