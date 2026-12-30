@@ -26,6 +26,12 @@ struct AttachmentView: View {
                         .scaledToFit()
                         .frame(maxHeight: 200)
                         .cornerRadius(8)
+                        .overlay(alignment: .topTrailing) {
+                            AttachmentMagnifier(name: attachment.name, preview: decodedImage) {
+                                guard let url = attachment.url ?? attachment.thumbnailURL else { throw URLError(.badURL) }
+                                return try await fetchFile(url)
+                            }
+                        }
                 } else {
                     RoundedRectangle(cornerRadius: 8)
                         .fill(Color.gray.opacity(0.2))
@@ -96,21 +102,15 @@ struct AttachmentView: View {
     /// Presents a save panel and writes the downloaded file to disk, also
     /// capturing the bytes into the local archive for future HTML exports.
     private func downloadFile(_ url: URL) {
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = attachment.name
-        savePanel.begin { response in
-            if response == .OK, let saveURL = savePanel.url {
-                Task {
-                    do {
-                        let (data, _) = try await URLSession.shared.data(from: url)
-                        try data.write(to: saveURL)
-                        await self.archiveMedia(data)
-                    } catch {
-                        print("Failed to save: \(error)")
-                    }
-                }
-            }
-        }
+        AttachmentSavePanel.save(name: attachment.name) { try await fetchFile(url) }
+    }
+
+    private func fetchFile(_ url: URL) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(from: url)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+        else { throw URLError(.badServerResponse) }
+        await archiveMedia(data)
+        return data
     }
 
     /// Stores attachment bytes (deduplicated by attachment id) into the local

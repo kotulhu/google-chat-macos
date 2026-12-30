@@ -7,6 +7,7 @@ import AppKit
 @MainActor
 class ChatViewModel: NSObject,ObservableObject {
     /// Spaces shown in the sidebar, sorted by recent activity.
+    @Published private(set) var pinCache: [String: PinCache] = [:]
     @Published var spaces: [ChatSpace] = []
     /// Messages of the currently selected space.
     @Published var messages: [Message] = []
@@ -45,6 +46,8 @@ class ChatViewModel: NSObject,ObservableObject {
     private let defaults = UserDefaults.standard
     private let lastReadKeyPrefix = "lastRead_"
     private var backgroundTimer: Timer?
+    private var sidebarChecked = [String: Date]()
+    private var sidebarInFlight = Set<String>()
     private let threadLastReadKeyPrefix = "threadLastRead_"
     
     
@@ -682,6 +685,7 @@ class ChatViewModel: NSObject,ObservableObject {
             updates[row.id] = messageWithCurrentReactions(row)
         }
         for id in removed {
+            pinCache[space.id]?.remove(id)
             reactionLoadTasks[id]?.cancel()
             reactionCache.removeValue(forKey: id)
             reactionLoadState.removeValue(forKey: id)
@@ -771,6 +775,9 @@ class ChatViewModel: NSObject,ObservableObject {
         self.currentUserName = ConfigManager.shared.localDisplayName.isEmpty
             ? authManager.userName
             : ConfigManager.shared.localDisplayName
+        pinCache.removeAll()
+        sidebarChecked.removeAll()
+        sidebarInFlight.removeAll()
         self.chatService = GoogleChatService(
             accessToken: token,
             authManager: authManager,
@@ -853,18 +860,25 @@ class ChatViewModel: NSObject,ObservableObject {
         }
     }
     
-    /// Fetches the newest messages of every space in parallel and reconciles
-    /// each one's sidebar timestamp, unread badge, dock badge and popup through
-    /// `syncIncomingState`. This is the only background sweep — it covers every
-    /// space that is not the currently-open chat (that one is handled by the
-    /// 5-second poll in `loadMessages`, which shares the same sink).
-    func refreshUnreadCounts(excludingOpen: Bool = false) async {
-        PerfBeacon.mark("Bg", phase: "refreshUnreadCounts START", detail: "spaces=\(spaces.count)")
+    /// Initial load discovers activity for every space. Later ticks only fetch due rows.
+    func refreshUnreadCounts(scheduled: Bool = false) async {
         guard let service = chatService else { return }
+        let schedule = SidebarPolling(options: .read(), mode: .current, now: Date())
+        let targets = spaces.enumerated().compactMap { offset, space -> ChatSpace? in
+            guard !sidebarInFlight.contains(space.id) else { return nil }
+            if scheduled {
+                if space.id == selectedSpace?.id && pollTimer != nil { return nil }
+                guard schedule.due(rank: offset + 1, lastMessage: space.lastMessageTimestamp,
+                                   checked: sidebarChecked[space.id]) else { return nil }
+            }
+            return space
+        }
+        guard !targets.isEmpty else { return }
         PerfBeacon.start("Bg", phase: "refreshUnreadCounts")
         await withTaskGroup(of: (String, [Message]).self) { group in
-            for space in spaces {
-                if excludingOpen && space.id == selectedSpace?.id && pollTimer != nil { continue }
+            for space in targets {
+                sidebarInFlight.insert(space.id)
+                sidebarChecked[space.id] = schedule.now
                 group.addTask {
                     do {
                         let page = try await service.fetchMessages(spaceId: space.id, pageSize: 20)
@@ -876,8 +890,10 @@ class ChatViewModel: NSObject,ObservableObject {
                 }
             }
             for await (spaceId, messages) in group {
-                guard service === chatService, !messages.isEmpty else { continue }
-                if excludingOpen && spaceId == selectedSpace?.id { continue }
+                guard service === chatService else { continue }
+                sidebarInFlight.remove(spaceId)
+                guard !messages.isEmpty else { continue }
+                if scheduled && spaceId == selectedSpace?.id && pollTimer != nil { continue }
                 await syncIncomingState(messages, for: spaceId, notify: true)
             }
         }
@@ -1043,16 +1059,20 @@ class ChatViewModel: NSObject,ObservableObject {
             sentNotificationIds.insert(dedupId)
 
             let resolved = await messageWithResolvedAuthor(incoming)
-            sendNotification(for: resolved, in: spaces[index])
+            if let destination = spaces.first(where: { $0.id == spaceId }) {
+                sendNotification(for: resolved, in: destination)
+            }
         }
     }
     
-    /// Space Events keeps the active feed out of the slower sidebar sweep.
+    /// Local scheduler only. Idle ticks issue no network requests.
     func startBackgroundRefresh() {
         backgroundTimer?.invalidate()
-        let mode = ChatSyncMode.current
-        backgroundTimer = Timer.scheduledTimer(withTimeInterval: mode.backgroundInterval, repeats: true) { [weak self] _ in
-            Task { await self?.refreshUnreadCounts(excludingOpen: mode == .spaceEvents) }
+        backgroundTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.backgroundTimer != nil, !self.isLoading else { return }
+                await self.refreshUnreadCounts(scheduled: true)
+            }
         }
     }
 
@@ -1480,6 +1500,7 @@ class ChatViewModel: NSObject,ObservableObject {
     
     /// Resets all caches and stops every background task (used on sign-out).
     func clearData() {
+        pinCache.removeAll()
         spaces = []
         messages = []
         invalidateThreadInfo()
@@ -2187,6 +2208,7 @@ class ChatViewModel: NSObject,ObservableObject {
         guard let service = chatService, let space = selectedSpace else { return false }
         do {
             try await service.deleteMessage(messageName: message.id)
+            pinCache[space.id]?.remove(message.id)
             await loadMessages(for: space)
             return true
         } catch {
@@ -3756,4 +3778,61 @@ class ChatViewModel: NSObject,ObservableObject {
 /// the `spaceId` of the chat to open is carried in the `userInfo` dictionary.
 extension Notification.Name {
     static let openSpaceFromNotification = Notification.Name("openSpaceFromNotification")
+}
+
+extension ChatViewModel {
+    func refreshPins(_ space: String, minutes: Int, force: Bool = false) async {
+        guard let service = chatService, selectedSpace?.id == space else { return }
+        var entry = pinCache[space] ?? PinCache()
+        guard !entry.busy, force || entry.remaining(minutes: minutes) == 0 else { return }
+        entry.busy = true
+        pinCache[space] = entry
+        defer { if service === chatService { pinCache[space]?.busy = false } }
+        do {
+            let list = try await service.listMessagePins(in: space)
+            guard service === chatService else { return }
+            pinCache[space]?.replace(list)
+        } catch {
+            guard service === chatService, !Task.isCancelled else { return }
+            pinCache[space]?.error = L.str("pins.loadError", String((error as NSError).code))
+        }
+    }
+
+    func changePin(_ id: String, in space: String, remove: MessagePin?) async {
+        guard let service = chatService, selectedSpace?.id == space,
+              id.hasPrefix(space + "/messages/"), pinCache[space]?.busy != true else { return }
+        pinCache[space, default: PinCache()].busy = true
+        defer { if service === chatService { pinCache[space]?.busy = false } }
+        do {
+            if let remove {
+                try await service.deleteMessagePin(remove)
+                guard service === chatService else { return }
+                pinCache[space]?.remove(id)
+            } else {
+                let pin = try await service.createMessagePin(in: space, message: id)
+                guard service === chatService else { return }
+                pinCache[space]?.remove(id)
+                pinCache[space]?.items.insert(pin, at: 0)
+            }
+            pinCache[space]?.error = nil
+        } catch {
+            guard service === chatService else { return }
+            let code = (error as NSError).code
+            if code == 409 || code == 404 {
+                pinCache[space]?.busy = false
+                await refreshPins(space, minutes: 1, force: true)
+            } else {
+                pinCache[space]?.error = code == 403 ? L.str("pins.denied") : L.str("pins.changeError", String(code))
+            }
+        }
+    }
+
+    func pinDetail(_ pin: MessagePin, space: String) async throws {
+        guard let service = chatService else { return }
+        var row = try await service.pinnedMessage(pin, in: space)
+        guard service === chatService, pinCache[space]?.items.contains(pin) == true else { return }
+        if row.isFromMe { row.authorName = currentUserDisplayName }
+        else if let sender = row.senderId { row.authorName = nameResolver.displayName(for: sender) }
+        pinCache[space]?.details[pin.message] = row
+    }
 }

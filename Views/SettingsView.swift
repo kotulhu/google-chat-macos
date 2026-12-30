@@ -17,6 +17,66 @@ struct SettingsView: View {
     /// The Settings window: editable OAuth client IDs, a local display name and
     /// a notification self-test, persisted through `ConfigManager`.
     var body: some View {
+        TabView {
+            generalSettings.tabItem { Label(L.str("sync.general"), systemImage: "gearshape") }
+            pollingSettings.tabItem { Label(L.str("sync.tab"), systemImage: "arrow.triangle.2.circlepath") }
+        }
+        .frame(width: 530, height: 560)
+    }
+
+    @AppStorage(PinCache.minutesKey) private var pinMinutes = PinCache.defaultMinutes
+    @State private var options = SidebarPolling.Options.read()
+
+    private var pollingSettings: some View {
+        Form {
+            Section {
+                Picker(L.str("sync.mode"), selection: $syncMode) {
+                    Text("Polling").tag(ChatSyncMode.polling)
+                    Text("Space Events").tag(ChatSyncMode.spaceEvents)
+                }
+                Text(L.str(syncMode == .spaceEvents ? "sync.events" : "sync.poll"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section(L.str("pins.title")) {
+                Stepper(L.str("pins.cache", pinMinutes), value: $pinMinutes, in: 1...120)
+            }
+            Section(L.str("sync.sidebar")) {
+                Toggle(L.str("sync.adaptive"), isOn: $options.enabled)
+                if options.enabled {
+                    Stepper(L.str("sync.top", options.topCount), value: $options.topCount, in: 1...500)
+                }
+                Picker(L.str(options.enabled ? "sync.active" : "sync.all"),
+                       selection: syncMode == .polling ? $options.pollingSeconds : $options.eventsSeconds) {
+                    ForEach([15, 30, 45, 60, 90, 120, 180], id: \.self) { seconds in
+                        Text(L.str("sync.seconds", seconds)).tag(seconds)
+                    }
+                }
+                if options.enabled {
+                    minutesPicker(L.str("sync.lower"), $options.lowerMinutes)
+                    Stepper(L.str("sync.months", options.months), value: $options.months, in: 1...11)
+                    minutesPicker(L.str("sync.interval"), $options.monthMinutes)
+                    Stepper(L.str("sync.years", options.years), value: $options.years, in: 1...10)
+                    minutesPicker(L.str("sync.interval"), $options.yearMinutes)
+                    Text(L.str("sync.note")).font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Button(L.str("sync.reset")) { options = .init() }
+        }
+        .formStyle(.grouped)
+        .onChange(of: options) { _, value in value.save() }
+    }
+
+    private func minutesPicker(_ label: String, _ value: Binding<Int>) -> some View {
+        Picker(label, selection: value) {
+            ForEach([1, 2, 3, 5, 10, 15, 20, 30, 45, 60], id: \.self) { minutes in
+                Text(L.str("sync.minutes", minutes)).tag(minutes)
+            }
+        }
+    }
+
+    private var generalSettings: some View {
+        ScrollView {
         Form {
             TextField("OAuth Client ID", text: $config.clientID)
                 .textFieldStyle(.roundedBorder)
@@ -33,20 +93,12 @@ struct SettingsView: View {
                 .font(.caption)
                 .foregroundColor(.secondary)
 
-            Picker(L.str("sync.mode"), selection: $syncMode) {
-                Text("Polling").tag(ChatSyncMode.polling)
-                Text("Space Events").tag(ChatSyncMode.spaceEvents)
-            }
-            Text(L.str(syncMode == .spaceEvents ? "sync.events" : "sync.poll"))
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
             feedFontSection
             notificationSection
         }
         .padding()
         .frame(width: 480)
+        }
         .task { await refreshNotificationStatus() }
     }
 

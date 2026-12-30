@@ -108,3 +108,57 @@ extension SpaceEventPage {
         return result.sorted { ($0.timestamp, $0.id) > ($1.timestamp, $1.id) }
     }
 }
+
+/// Sidebar rank is one-based in the full sorted list, before search filtering.
+struct SidebarPolling {
+    static let key = "sidebarPolling.v1"
+    struct Options: Codable, Equatable {
+        var enabled = true
+        var topCount = 15
+        var pollingSeconds = 30
+        var eventsSeconds = 60
+        var lowerMinutes = 5
+        var months = 1
+        var monthMinutes = 10
+        var years = 1
+        var yearMinutes = 15
+
+        static func read(_ defaults: UserDefaults = .standard) -> Self {
+            guard let data = defaults.data(forKey: SidebarPolling.key),
+                  let value = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+            return value
+        }
+
+        func save(_ defaults: UserDefaults = .standard) {
+            if let data = try? JSONEncoder().encode(self) { defaults.set(data, forKey: SidebarPolling.key) }
+        }
+    }
+
+    let options: Options
+    let mode: ChatSyncMode
+    let now: Date
+    private let monthCutoff: Date
+    private let yearCutoff: Date
+
+    init(options: Options, mode: ChatSyncMode, now: Date, calendar: Calendar = .current) {
+        self.options = options
+        self.mode = mode
+        self.now = now
+        monthCutoff = calendar.date(byAdding: .month, value: -options.months, to: now) ?? .distantPast
+        yearCutoff = calendar.date(byAdding: .year, value: -options.years, to: now) ?? .distantPast
+    }
+
+    func interval(rank: Int, lastMessage: Date?) -> TimeInterval {
+        let active = TimeInterval(mode == .polling ? options.pollingSeconds : options.eventsSeconds)
+        guard options.enabled else { return active }
+        if let lastMessage, lastMessage < yearCutoff { return TimeInterval(options.yearMinutes * 60) }
+        if let lastMessage, lastMessage < monthCutoff { return TimeInterval(options.monthMinutes * 60) }
+        return rank <= options.topCount ? active : TimeInterval(options.lowerMinutes * 60)
+    }
+
+    func due(rank: Int, lastMessage: Date?, checked: Date?) -> Bool {
+        guard let checked, checked <= now else { return true }
+        // Allow small timer jitter without skipping an entire tick.
+        return now.timeIntervalSince(checked) + 1 >= interval(rank: rank, lastMessage: lastMessage)
+    }
+}

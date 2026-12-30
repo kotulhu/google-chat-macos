@@ -1598,3 +1598,52 @@ class GoogleChatService {
         }
     }
 }
+
+extension GoogleChatService {
+    private func pinRequest(_ path: String, method: String = "GET", message: String? = nil,
+                            token: String? = nil) async throws -> Data {
+        var parts = URLComponents(string: baseURL + path)
+        if let token { parts?.queryItems = [URLQueryItem(name: "pageToken", value: token)] }
+        guard let url = parts?.url else { throw URLError(.badURL) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.httpMethod = method
+        if let message {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONEncoder().encode(["message": message])
+        }
+        let (data, response) = try await authorizedData(for: request)
+        try validateHTTPResponse(response, data: data, domain: "MessagePins")
+        return data
+    }
+
+    func listMessagePins(in space: String) async throws -> [MessagePin] {
+        var result = [MessagePin]()
+        var token: String?
+        repeat {
+            let data = try await pinRequest(space + "/messagePins", token: token)
+            let page = try JSONDecoder().decode(MessagePinPage.self, from: data)
+            result += page.messagePins ?? []
+            token = page.nextPageToken
+        } while token?.isEmpty == false
+        return result
+    }
+
+    func createMessagePin(in space: String, message: String) async throws -> MessagePin {
+        let data = try await pinRequest(space + "/messagePins", method: "POST", message: message)
+        return try JSONDecoder().decode(MessagePin.self, from: data)
+    }
+
+    func deleteMessagePin(_ pin: MessagePin) async throws {
+        _ = try await pinRequest(pin.name, method: "DELETE")
+    }
+
+    func pinnedMessage(_ pin: MessagePin, in space: String) async throws -> Message {
+        let data = try await pinRequest(pin.message)
+        let object = try JSONSerialization.jsonObject(with: data)
+        let wrapped = try JSONSerialization.data(withJSONObject: ["messages": [object]])
+        guard let row = try decodeMessages(wrapped, spaceId: space).messages.first else {
+            throw URLError(.cannotDecodeContentData)
+        }
+        return row
+    }
+}

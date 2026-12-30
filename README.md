@@ -14,6 +14,7 @@ A native macOS client for Google Chat, built with SwiftUI. This is an alternativ
 
 - **Chats & Spaces:**
   - View and manage all your chats; sort by recent activity.
+  - **Pinned messages** use [Google Chat messagePins](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.messagePins). Use the pin in the header or right-click a message. Grant `chat.spaces.pins` at sign-in to pin or unpin. Settings → Polling controls the cache (10 minutes by default).
   - **Pinned chats** keep important conversations on top.
   - Resume at the read boundary, see the unread count and jump to the latest message with the floating arrow.
   - Filter chats by name; create new chats and start direct messages from the sidebar.
@@ -57,7 +58,7 @@ Use macOS 14.7 or later, Xcode 16.2 (tested), an Apple signing identity and a Go
 5. Under [Clients](https://console.cloud.google.com/auth/clients), select **Create client → iOS**. Enter the exact Xcode bundle ID and copy the Client ID. [Google Sign-In for macOS](https://developers.google.com/identity/sign-in/ios/start-integrating) uses the iOS client type and requires signing for Keychain access.
 6. Follow the [shared configuration example](#local-config) below. Run the copy command from the repository root, edit both values in `GoogleChat/Config/GoogleChat.local.xcconfig`, then choose **GoogleChat → My Mac** in Xcode. Wait for Swift Package Manager and press **⌘R**.
 7. Open **Settings** with **⌘,**. Verify **OAuth Client ID** matches the local file. A previously saved value takes precedence. **Reversed Client ID** is read-only. The URL scheme in [Info.plist](Info.plist) is registered at build time, so rebuild after changing the ID. **Display name** is optional and local. Sign in with the authorized account, grant permissions and check that chats load. Allow notifications in macOS if desired.
-8. **Sync mode** defaults to **Polling** (open chat every 5 seconds, all chats every 30 seconds). **Space Events** checks changes in the open chat every 10 seconds and other chats every minute. Both modes work without a separate server. Push is planned.
+8. In **Settings → Polling**, choose **Polling** (default, open chat every 5 seconds) or **Space Events** (open chat changes every 10 seconds). The first 15 sidebar rows are checked every 30 or 60 seconds respectively. Lower rows are checked every 5 minutes. Inactivity over one month or one year takes priority, raising the interval to 10 or 15 minutes respectively. You can adjust these values or disable adaptive checks. Push is planned.
 
 <a id="setup-ru"></a>
 ## Первый запуск на Mac
@@ -102,6 +103,7 @@ Use macOS 14.7 or later, Xcode 16.2 (tested), an Apple signing identity and a Go
 
 ```text
 https://www.googleapis.com/auth/chat.spaces.readonly
+https://www.googleapis.com/auth/chat.spaces.pins
 https://www.googleapis.com/auth/chat.messages.readonly
 https://www.googleapis.com/auth/chat.messages.create
 https://www.googleapis.com/auth/chat.messages
@@ -154,16 +156,31 @@ GOOGLE_REVERSED_CLIENT_ID = com.googleusercontent.apps.1234567890-abc
 | OAuth Client ID | Полное значение `GOOGLE_CLIENT_ID`. При первом запуске оно берётся из сборки. Ранее сохранённое в настройках значение имеет приоритет. |
 | Reversed Client ID | Вычисляется автоматически. Сверьте с `GOOGLE_REVERSED_CLIENT_ID` в локальном файле. |
 | Отображаемое имя | По желанию. Это локальное имя для ваших сообщений. |
-| Синхронизация | Для первой проверки оставьте **Polling**. После успешного входа можно выбрать **Space Events**. |
+| Поллинг → Синхронизация | Для первой проверки оставьте **Polling**. После успешного входа можно выбрать **Space Events**. |
 
 Войдите в Google под разрешённым аккаунтом и подтвердите доступ. Проверьте, что появился список чатов, в открытом чате видны сообщения и после перезапуска вход сохранился. При необходимости разрешите уведомления в **Системные настройки macOS → Уведомления**.
 
-| Режим | Открытый чат | Остальные чаты |
+| Режим | Открытый чат | Верхние 15 строк при недавней активности |
 | --- | --- | --- |
-| Polling | Каждые 5 секунд | Каждые 30 секунд, включая открытый |
+| Polling | Каждые 5 секунд | Каждые 30 секунд |
 | Space Events | Только изменения каждые 10 секунд | Раз в минуту |
 
+В **Настройки → Поллинг** можно изменить количество активных строк, интервалы и возрастные пороги. При входе проверяются все чаты. Затем для фоновой проверки действует первое подходящее правило.
+
+1. Последнее сообщение старше года — каждые 15 минут.
+2. Последнее сообщение старше месяца — каждые 10 минут.
+3. Чат в первых 15 строках — по таблице выше.
+4. Чат ниже — каждые 5 минут.
+
+Закреплённые чаты занимают места в начале списка. Поиск не меняет нумерацию. Открытый чат проверяется отдельно. Уведомление о новом сообщении в старом чате может задержаться до следующей проверки. Если выключить учёт позиции и даты, все фоновые чаты будут проверяться с одинаковым интервалом для выбранного режима.
+
 Оба режима работают без собственного сервера. [Space Events](../docs/SPACE_EVENTS.md) использует метод [Google Chat API](https://developers.google.com/workspace/chat/api/reference/rest/v1/spaces.spaceEvents/list). [Push через Pub/Sub](../docs/GOOGLE_CHAT_PUSH.md) пока находится на стадии планирования.
+
+### Закреплённые сообщения
+
+Значок булавки в заголовке открывает список закреплений. Нажмите правой кнопкой на сообщение и выберите «Закрепить сообщение» или «Открепить сообщение». Действие меняет общий список в Google Chat. Для просмотра достаточно `chat.spaces.readonly`. Для изменения добавьте `https://www.googleapis.com/auth/chat.spaces.pins` в Data Access и повторно войдите в приложение, если входили до обновления.
+
+В «Настройки → Поллинг → Закреплённые сообщения» можно выбрать срок кэша от 1 до 120 минут. По умолчанию список открытого чата обновляется раз в 10 минут. Стрелка обновления в списке запрашивает данные сразу.
 
 ### Если вход не работает
 

@@ -13,6 +13,8 @@ struct MessageBubbleView: View {
     var onToggleReaction: ((String, String) async -> Void)? = nil
     var onEdit: ((Message) -> Void)? = nil
     var onDelete: ((Message) -> Void)? = nil
+    var pinned = false
+    var onChangePin: (() -> Void)? = nil
     var onQuote: ((Message) -> Void)? = nil
     /// Starts a thread reply for this message (or a new thread when it has none).
     var onReplyInThread: ((Message) -> Void)? = nil
@@ -35,6 +37,7 @@ struct MessageBubbleView: View {
     @ObservedObject var nameResolver: NameResolver
     /// Fallback avatar URLs from the space's membership list, used when the
     /// People API has no photo for a sender.
+    var myUserID: String = ""
     var memberAvatarURLs: [String: URL] = [:]
     @State private var showReactionPicker = false
     /// Видимость строки управляет анимацией GIF (первый кадр вне viewport).
@@ -82,6 +85,10 @@ struct MessageBubbleView: View {
                 }
                 
 
+                if pinned {
+                    Label(L.str("pins.mark"), systemImage: "pin.fill")
+                        .font(.caption.bold()).foregroundStyle(Color.accentColor)
+                }
                 if message.mentionsMe {
                     Label(L.str("mention.you"), systemImage: "at")
                         .font(.caption.bold())
@@ -163,23 +170,12 @@ struct MessageBubbleView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(message.reactions) { reaction in
-                                Button {
+                                ReactionChip(reaction: reaction, myUserID: myUserID,
+                                             members: mentionDisplayNames, avatars: memberAvatarURLs,
+                                             accessToken: accessToken, resolver: nameResolver) {
                                     toggleReaction(reaction.emoji)
-                                } label: {
-                                    Text("\(reaction.emoji) \(reaction.count)")
-                                        .font(.caption)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(reaction.isMine ? Color.accentColor.opacity(0.25) : Color(NSColor.controlBackgroundColor))
-                                        .clipShape(Capsule())
                                 }
-                                .buttonStyle(.plain)
-                                // Всплывающая подсказка с логами поставивших реакцию.
-                                .help(reactionUsersText(reaction))
                                 .onAppear {
-                                    // Подтягиваем имена пользователей, которые ещё не разрешены,
-                                    // чтобы подсказка обновлялась по мере готовности данных.
-                                    Task { await nameResolver.resolve(userIds: Set(reaction.userIds)) }
                                     if ReactionDiagnosticsLogger.shared.isEnabled {
                                         ReactionDiagnosticsLogger.shared.log(
                                             stage: "ui",
@@ -252,6 +248,11 @@ struct MessageBubbleView: View {
             if !message.text.isEmpty || !message.attachments.isEmpty || message.forwardedMessage != nil {
                 Button(L.str("copy.text")) {
                     copyToClipboard()
+                }
+            }
+            if let onChangePin {
+                Button(action: onChangePin) {
+                    Label(L.str(pinned ? "pins.remove" : "pins.add"), systemImage: pinned ? "pin.slash" : "pin")
                 }
             }
             Button(L.str("quote")) {
@@ -392,13 +393,6 @@ struct MessageBubbleView: View {
         Task {
             await onToggleReaction?(message.id, emoji)
         }
-    }
-
-    /// Собирает строку с логами пользователей, поставивших реакцию, для всплывающей
-    /// подсказки. Имена разрешаются через NameResolver (имя → email → краткий ID).
-    private func reactionUsersText(_ reaction: MessageReaction) -> String {
-        let names = reaction.userIds.map { nameResolver.displayName(for: $0) }
-        return names.joined(separator: ", ")
     }
 
     /// Renders the snapshot embedded in a forwarded message. Unlike a quote,
@@ -617,7 +611,7 @@ struct AttachmentRow: View {
         // разрастётся (для высокой картинки — с ~339 до 500 пт). FeedViewportAnchor
         // воспринимает это как изменение контента и тянет скролл обратно на
         // изображение, мешая пролистывать ленту вверх.
-        let key = attachment.resourceName ?? attachment.name
+        let key = attachment.id
         if let size = ImageDimensions.shared.cachedSize(forKey: key), size.height > 0 {
             let slot = MediaLayout.displaySize(forPixelSize: size)
             _reservedAspectRatio = State(initialValue: size.width / size.height)
@@ -708,8 +702,11 @@ struct AttachmentRow: View {
                                 .resizable()
                                 .aspectRatio(contentMode: .fit)
                         }
+                        .overlay(alignment: .topTrailing) {
+                            AttachmentMagnifier(name: attachment.name, preview: decodedImage, load: attachmentData)
+                        }
                         Button(L.str("download")) {
-                            downloadFile(from: attachment.url)
+                            downloadFile()
                         }
                         .font(.caption)
                         .frame(height: Self.downloadButtonHeight)
@@ -745,7 +742,7 @@ struct AttachmentRow: View {
                             }
                         }
                         Button(L.str("download")) {
-                            downloadFile(from: attachment.url)
+                            downloadFile()
                         }
                         .font(.caption)
                         .frame(height: Self.downloadButtonHeight)
@@ -770,7 +767,7 @@ struct AttachmentRow: View {
                     }
                     Spacer()
                     Button(L.str("download")) {
-                        downloadFile(from: attachment.url)
+                        downloadFile()
                     }
                     .font(.caption)
                 }
@@ -1035,7 +1032,7 @@ struct AttachmentRow: View {
     }
 
     private var attachmentCacheKey: String {
-        attachment.resourceName ?? attachment.name
+        attachment.id
     }
 
     /// Builds the list of candidate URLs (resource name, upload token, thumbnail,
@@ -1056,6 +1053,10 @@ struct AttachmentRow: View {
             candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .none))
             candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .bearer))
         }
+        if let downloadURL = attachment.url {
+            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .none))
+            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .bearer))
+        }
         if let uploadToken = attachment.uploadToken,
            let thumbnailURL = attachmentURL(forToken: uploadToken, urlType: "THUMBNAIL_URL") {
             candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .none))
@@ -1064,10 +1065,6 @@ struct AttachmentRow: View {
         if let thumbnailURL = attachment.thumbnailURL {
             candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .none))
             candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .bearer))
-        }
-        if let downloadURL = attachment.url {
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .none))
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .bearer))
         }
         return deduplicated(candidates)
     }
@@ -1267,107 +1264,31 @@ struct AttachmentRow: View {
         return value
     }
 
-    /// Presents a save panel and downloads the attachment, preferring the cache
-    /// and the resource-name media API where available.
-    private func downloadFile(from url: URL?) {
-        let cacheKey = attachmentCacheKey
-        if let cachedData = AttachmentCache.shared.get(forKey: cacheKey) {
-            saveData(cachedData)
-            return
-        }
-        
+    private func downloadFile() {
+        AttachmentSavePanel.save(name: attachment.name, load: attachmentData)
+    }
+
+    private func attachmentData() async throws -> Data {
+        let key = attachmentCacheKey
+        if let data = AttachmentCache.shared.get(forKey: key) { return data }
+        let data: Data
         if attachment.isImage {
-            let savePanel = NSSavePanel()
-            savePanel.nameFieldStringValue = attachment.name
-            savePanel.begin { response in
-                if response == .OK, let saveURL = savePanel.url {
-                    Task {
-                        do {
-                            let data = try await loadImageData()
-                            AttachmentCache.shared.set(data, forKey: cacheKey)
-                            try data.write(to: saveURL)
-                            print("✅ Image saved: \(saveURL.lastPathComponent)")
-                        } catch {
-                            print("❌ Failed to save image: \(error)")
-                        }
-                    }
-                }
-            }
-            return
+            if let cached = ImagePipeline.shared.originalData(for: key) { return cached }
+            data = try await loadImageData()
+        } else {
+            guard let url = attachment.resourceName.flatMap(mediaURL(forResourceName:)) ?? attachment.url
+            else { throw URLError(.badURL) }
+            var request = URLRequest(url: url)
+            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+            let (bytes, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
+            else { throw URLError(.badServerResponse) }
+            data = bytes
         }
-        
-        if let resourceName = attachment.resourceName {
-            downloadUsingResourceName(resourceName, cacheKey: cacheKey)
-            return
-        }
-        
-        guard let url = url else { return }
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = attachment.name
-        savePanel.begin { response in
-            if response == .OK, let saveURL = savePanel.url {
-                Task {
-                    do {
-                        var request = URLRequest(url: url)
-                        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-                        let (data, _) = try await URLSession.shared.data(for: request)
-                        AttachmentCache.shared.set(data, forKey: cacheKey)
-                        try data.write(to: saveURL)
-                        print("✅ File saved (fallback): \(saveURL.lastPathComponent)")
-                    } catch {
-                        print("❌ Failed to save: \(error)")
-                    }
-                }
-            }
-        }
+        AttachmentCache.shared.set(data, forKey: key)
+        return data
     }
 
-    /// Writes already-downloaded data to a user-chosen location on disk.
-    private func saveData(_ data: Data) {
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = attachment.name
-        savePanel.begin { response in
-            if response == .OK, let saveURL = savePanel.url {
-                do {
-                    try data.write(to: saveURL)
-                    print("✅ File saved from cache: \(saveURL.lastPathComponent)")
-                } catch {
-                    print("❌ Failed to save from cache: \(error)")
-                }
-            }
-        }
-    }
-
-    /// Downloads a non-image attachment through the Google Chat media API.
-    private func downloadUsingResourceName(_ resourceName: String, cacheKey: String) {
-        let savePanel = NSSavePanel()
-        savePanel.nameFieldStringValue = attachment.name
-        savePanel.begin { response in
-            if response == .OK, let saveURL = savePanel.url {
-                Task {
-                    let urlString = "https://chat.googleapis.com/v1/media/\(resourceName)?alt=media"
-                    guard let url = URL(string: urlString) else { return }
-                    
-                    var request = URLRequest(url: url)
-                    request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-                    
-                    do {
-                        let (data, response) = try await URLSession.shared.data(for: request)
-                        if let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 {
-                            AttachmentCache.shared.set(data, forKey: cacheKey)
-                            try data.write(to: saveURL)
-                            print("✅ File saved via media API: \(saveURL.lastPathComponent), size: \(data.count) bytes")
-                        } else {
-                            print("❌ HTTP error while downloading: \((response as? HTTPURLResponse)?.statusCode ?? -1)")
-                        }
-                    } catch {
-                        print("❌ Failed to download via media API: \(error)")
-                    }
-                }
-            }
-        }
-    }
-    
     /// Picks an SF Symbol icon name based on the attachment MIME type.
     private func fileIcon(for mimeType: String) -> String {
         if mimeType.hasPrefix("image/") {

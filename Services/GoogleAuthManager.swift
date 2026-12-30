@@ -74,6 +74,7 @@ class GoogleAuthManager: ObservableObject {
         
         let additionalScopes = [
             "https://www.googleapis.com/auth/chat.spaces.readonly",
+            "https://www.googleapis.com/auth/chat.spaces.pins",
             "https://www.googleapis.com/auth/chat.messages.readonly",
             "https://www.googleapis.com/auth/chat.messages.create",
             "https://www.googleapis.com/auth/chat.messages",

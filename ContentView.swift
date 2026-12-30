@@ -382,6 +382,7 @@ struct ChatDetailView: View {
     @ObservedObject var scheduledStore: ScheduledMessageStore
     @State private var newMessageText = ""
     @State private var selectedFiles: [URL] = []
+    @State private var pinPreview: Message?
     @State private var scrollProxy: ScrollViewProxy?
     @State private var feedAnchor = FeedViewportAnchorController()
     @StateObject private var feedScrollBridge = FeedScrollBridge()
@@ -410,6 +411,9 @@ struct ChatDetailView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if let warning = chatVM.pinCache[space.id]?.error {
+                Text(warning).font(.caption).foregroundStyle(.orange).padding(6)
+            }
             requestPendingBanner
             exportErrorBanner
             messageList
@@ -423,6 +427,21 @@ struct ChatDetailView: View {
             guard let url else { return }
             NSWorkspace.shared.activateFileViewerSelecting([url])
             chatVM.clearExportResult()
+        }
+        .sheet(item: $pinPreview) { row in
+            VStack {
+                HStack {
+                    Label(L.str("pins.title"), systemImage: "pin.fill").font(.headline)
+                    Spacer()
+                    Button(L.str("close")) { pinPreview = nil }.keyboardShortcut(.cancelAction)
+                }
+                Divider()
+                ScrollView {
+                    MessageBubbleView(message: row, accessToken: chatVM.accessToken,
+                                      mentionDisplayNames: mentionDisplayNames,
+                                      nameResolver: chatVM.nameResolver, myUserID: chatVM.myUserId, memberAvatarURLs: memberAvatarURLs)
+                }
+            }.padding().frame(width: 640, height: 480)
         }
         .sheet(isPresented: $isAddCustomEmojiOpen) {
             AddCustomEmojiView(chatVM: chatVM)
@@ -490,6 +509,16 @@ struct ChatDetailView: View {
             
             Spacer()
             
+            MessagePinsButton(model: chatVM, space: space.id) { row in
+                guard chatVM.conversationMessages.contains(where: { $0.id == row.id }),
+                      let scrollProxy else {
+                    pinPreview = row
+                    return
+                }
+                pinFeedToBottom = false
+                feedAnchor.beginProgrammaticScroll()
+                scrollProxy.scrollTo(row.id, anchor: .center)
+            }
             Menu {
                 Button {
                     chatVM.exportArchive(allChats: false)
@@ -989,7 +1018,8 @@ struct ChatDetailView: View {
     /// One message row bound to the scroll context, so the huge init call does
     /// not burden the body's type checker.
     private func messageRow(_ message: Message, proxy: ScrollViewProxy, memberAvatars: [String: URL]) -> some View {
-        MessageBubbleView(
+        let pin = chatVM.pinCache[space.id]?.items.first { $0.message == message.id }
+        return MessageBubbleView(
             message: message,
             accessToken: chatVM.accessToken,
             onSenderTap: { userId in
@@ -1011,6 +1041,10 @@ struct ChatDetailView: View {
             },
             onDelete: { message in
                 Task { await chatVM.deleteMessage(message) }
+            },
+            pinned: pin != nil,
+            onChangePin: {
+                Task { await chatVM.changePin(message.id, in: space.id, remove: pin) }
             },
             onQuote: { message in
                 quotedDraft = message
@@ -1036,6 +1070,7 @@ struct ChatDetailView: View {
             },
             viewportVisibility: feedAnchor.visibility,
             nameResolver: chatVM.nameResolver,
+            myUserID: chatVM.myUserId,
             memberAvatarURLs: memberAvatars
         )
         .modifier(MessageReadObserver(enabled: positioned, messageID: message.id) {
