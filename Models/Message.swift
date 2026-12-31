@@ -264,6 +264,8 @@ struct Message: Identifiable, Equatable, Codable {
     static func == (lhs: Message, rhs: Message) -> Bool {
         lhs.id == rhs.id &&
         lhs.text == rhs.text &&
+        lhs.senderId == rhs.senderId &&
+        lhs.formattedText == rhs.formattedText &&
         lhs.authorName == rhs.authorName &&
         lhs.mentionsMe == rhs.mentionsMe &&
         lhs.isFromMe == rhs.isFromMe &&

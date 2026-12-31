@@ -1,57 +1,20 @@
 import Foundation
 import CryptoKit
-import SwiftUI
 
-/// A memory + disk cache for attachment data (used for images and files),
-    /// keyed by resource/attachment name.
-    class AttachmentCache {
-    static let shared = AttachmentCache()
-    private static let memoryLimitBytes = 50 * 1024 * 1024
-    private let cache = NSCache<NSString, NSData>()
-    private let diskDirectory: URL
-    
-    private init() {
-        cache.countLimit = 100
-        cache.totalCostLimit = Self.memoryLimitBytes
-        diskDirectory = CachePaths.baseDirectory.appendingPathComponent("Attachments", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
-    }
-    
-    /// Returns cached data (memory first, then disk), or nil on a full miss.
-    func get(forKey key: String) -> Data? {
-        if let data = cache.object(forKey: key as NSString) as? Data {
-            return data
-        }
-
-        let fileURL = diskURL(forKey: key)
-        guard let data = try? Data(contentsOf: fileURL) else {
-            return nil
-        }
-
-        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
-        return data
-    }
-    
-    /// Stores data in memory and on disk.
-    func set(_ data: Data, forKey key: String) {
-        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
-        try? data.write(to: diskURL(forKey: key), options: [.atomic])
-        print("📎 Attachment cache stored: \(key), size: \(data.count)")
-    }
-    
-    /// Resolves the on-disk file for a key.
-    private func diskURL(forKey key: String) -> URL {
-        diskDirectory.appendingPathComponent(CachePaths.fileName(forKey: key))
-    }
-}
-
-typealias ImageCache = AttachmentCache
 
 /// Disk-only JSON cache for the message lists of each space.
 class MessageCache {
     static let shared = MessageCache()
     private let diskDirectory: URL
-    private let decoder = JSONDecoder()
+    private struct Snapshot: Decodable {
+        var rows: [Message] = []
+        init(from decoder: Decoder) throws {
+            var values = try decoder.unkeyedContainer()
+            while !values.isAtEnd && rows.count < FeedWindow.limit {
+                rows.append(try values.decode(Message.self))
+            }
+        }
+    }
     /// Serialises encodes/writes so a slow poll snapshot cannot land after a
     /// newer one for the same space. Encoding happens on this queue, never on
     /// the main thread.
@@ -60,28 +23,18 @@ class MessageCache {
     private init() {
         diskDirectory = CachePaths.baseDirectory.appendingPathComponent("Messages", isDirectory: true)
         try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
-        decoder.dateDecodingStrategy = .iso8601
     }
     
-    /// Loads the cached messages of a space, or nil if nothing is stored.
-    func get(spaceId: String) -> [Message]? {
-        let fileURL = diskURL(forKey: spaceId)
-        guard let data = try? Data(contentsOf: fileURL) else {
-            return nil
-        }
-        return try? decoder.decode([Message].self, from: data)
-    }
-
     /// Loads and decodes the cached messages of a space off the main thread.
     func getAsync(spaceId: String) async -> [Message]? {
         let fileURL = diskURL(forKey: spaceId)
         return await Task.detached(priority: .userInitiated) {
-            guard let data = try? Data(contentsOf: fileURL) else {
+            guard let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
                 return nil
             }
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
-            return try? decoder.decode([Message].self, from: data)
+            return try? decoder.decode(Snapshot.self, from: data).rows
         }.value
     }
     
@@ -92,6 +45,7 @@ class MessageCache {
     /// optional completion reports back on the same queue (callers only use it
     /// for perf beacons).
     func set(_ messages: [Message], forSpaceId spaceId: String, completion: (() -> Void)? = nil) {
+        let messages = FeedWindow.latest(messages)
         writeQueue.async {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
@@ -116,7 +70,7 @@ class MessageCache {
 
 /// Shared location + hashed file-name helpers for the attachment and message
 /// caches.
-private enum CachePaths {
+enum CachePaths {
     static let baseDirectory: URL = {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory

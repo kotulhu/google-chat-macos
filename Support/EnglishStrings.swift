@@ -6,6 +6,10 @@ import Foundation
 public enum EnglishStrings {
     /// Key-value mapping shared with the localization coordinator (`L`).
     public static let dict: [String: String] = [
+        "motion.menu": "Feed diagnostics",
+        "motion.enabled": "Record scroll shifts",
+        "motion.mark": "Mark a jump",
+        "motion.folder": "Open log folder",
         // App menu
         "about": "About",
         "settings": "Settings...",
@@ -201,11 +205,13 @@ public enum EnglishStrings {
         "add.custom.icon.error.duplicate": "This name is already taken — try a different one.",
         "add.custom.icon.scope.failed": "Access to custom emoji was not granted",
         "image.open": "Open image",
+        "image.controls": "Scroll to zoom. Click and drag to pan a zoomed image.",
         "image.fit": "Fit to window",
         "image.previewOnly": "Only the thumbnail is available",
         "download": "Download",
         "loading": "Loading...",
         "load.failed": "Failed to load",
+        "history.latest": "Latest messages",
         "history.load.previous": "Load previous messages",
         "date.yesterday": "'Yesterday, ' HH:mm",
 

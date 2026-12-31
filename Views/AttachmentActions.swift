@@ -5,7 +5,7 @@ final class AttachmentSavePanel: NSObject, NSOpenSavePanelDelegate {
     private var requested = ""
     private var suggested = ""
 
-    static func save(name: String, load: @escaping () async throws -> Data) {
+    static func save(name: String, load: @escaping () async throws -> URL) {
         let panel = NSSavePanel()
         let delegate = AttachmentSavePanel()
         let filename = (name as NSString).lastPathComponent
@@ -19,9 +19,9 @@ final class AttachmentSavePanel: NSObject, NSOpenSavePanelDelegate {
             _ = delegate // NSSavePanel holds its delegate weakly.
             Task {
                 do {
-                    let data = try await load()
+                    let file = try await load()
                     _ = try await Task.detached(priority: .userInitiated) {
-                        try AttachmentFile.write(data, to: destination)
+                        try AttachmentFile.copy(file, to: destination)
                     }.value
                 } catch {
                     NSApp.presentError(error)
@@ -74,7 +74,7 @@ private final class PictureWindows: NSObject, NSWindowDelegate {
 struct AttachmentMagnifier: View {
     let name: String
     let preview: NSImage
-    let load: () async throws -> Data
+    let load: () async throws -> URL
 
     var body: some View {
         Button {
@@ -97,9 +97,8 @@ struct AttachmentMagnifier: View {
 private struct AttachmentPicture: View {
     let name: String
     let preview: NSImage
-    let load: () async throws -> Data
+    let load: () async throws -> URL
     @State private var original: NSImage?
-    @State private var bytes: Data?
     @State private var failed = false
     @State private var zoom: CGFloat = 1
 
@@ -116,31 +115,21 @@ private struct AttachmentPicture: View {
                     .disabled(zoom >= 8)
                 Spacer()
                 Button(L.str("download")) {
-                    if let bytes { AttachmentSavePanel.save(name: name) { bytes } }
-                }.disabled(bytes == nil)
+                    AttachmentSavePanel.save(name: name, load: load)
+                }.disabled(original == nil)
             }
             .padding(10)
             Divider()
-            GeometryReader { area in
-                let picture = original ?? preview
-                let size = picture.size
-                let scale = min(area.size.width / max(1, size.width), area.size.height / max(1, size.height)) * zoom
-                ScrollView([.horizontal, .vertical]) {
-                    Image(nsImage: picture)
-                        .resizable()
-                        .frame(width: size.width * scale, height: size.height * scale)
-                        .frame(minWidth: area.size.width, minHeight: area.size.height)
-                }
-                .defaultScrollAnchor(.center)
-            }
+            PictureCanvas(image: original ?? preview, zoom: $zoom)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .help(L.str("image.controls"))
         }
         .frame(minWidth: 460, minHeight: 300)
         .task {
             do {
-                let data = try await load()
-                guard let image = NSImage(data: data) else { throw URLError(.cannotDecodeContentData) }
+                let file = try await load()
+                guard let image = NSImage(contentsOf: file) else { throw URLError(.cannotDecodeContentData) }
                 original = image
-                bytes = data
             } catch { failed = true }
         }
     }

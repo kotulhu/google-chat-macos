@@ -32,9 +32,8 @@ struct MessageBubbleView: View {
     /// Step 4: visibility store for deferring media size changes in intersecting rows.
     var viewportVisibility: FeedViewportVisibility = .dummy
     
-    @ObservedObject private var reactionHistory = ReactionHistoryStore.shared
     @ObservedObject private var config = ConfigManager.shared
-    @ObservedObject var nameResolver: NameResolver
+    let nameResolver: NameResolver
     /// Fallback avatar URLs from the space's membership list, used when the
     /// People API has no photo for a sender.
     var myUserID: String = ""
@@ -64,11 +63,10 @@ struct MessageBubbleView: View {
             VStack(alignment: message.isFromMe ? .trailing : .leading, spacing: 4) {
                 if !message.isFromMe {
                     if let senderId = message.senderId {
-                        let avatarURL = nameResolver.avatarURL(for: senderId) ?? memberAvatarURLs[senderId]
                         HStack(spacing: 6) {
-                            AvatarImage(url: avatarURL,
-                                        name: message.authorName,
-                                        accessToken: accessToken)
+                            FeedAvatar(resolver: nameResolver, sender: senderId,
+                                       fallback: memberAvatarURLs[senderId],
+                                       name: message.authorName, token: accessToken)
                                 .frame(width: 20, height: 20)
                             Button(message.authorName) {
                                 onSenderTap?(senderId)
@@ -167,38 +165,36 @@ struct MessageBubbleView: View {
                 }
 
                 if !message.reactions.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(message.reactions) { reaction in
-                                ReactionChip(reaction: reaction, myUserID: myUserID,
-                                             members: mentionDisplayNames, avatars: memberAvatarURLs,
-                                             accessToken: accessToken, resolver: nameResolver) {
-                                    toggleReaction(reaction.emoji)
-                                }
-                                .onAppear {
-                                    if ReactionDiagnosticsLogger.shared.isEnabled {
-                                        ReactionDiagnosticsLogger.shared.log(
-                                            stage: "ui",
-                                            messageId: message.id,
-                                            spaceId: nil,
-                                            createdTime: message.timestamp,
-                                            loadedVia: nil,
-                                            fields: [
-                                                "modelReactionCount": message.reactions.count,
-                                                "displayedReactionCount": message.reactions.count,
-                                                "uiMismatch": false,
-                                                "chipEmoji": reaction.emoji,
-                                                "chipCount": reaction.count,
-                                                "chipIsMine": reaction.isMine,
-                                                "chipEvent": "render",
-                                            ]
-                                        )
-                                    }
+                    ReactionLayout(trailing: message.isFromMe) {
+                        ForEach(message.reactions) { reaction in
+                            ReactionChip(reaction: reaction, myUserID: myUserID,
+                                         members: mentionDisplayNames, avatars: memberAvatarURLs,
+                                         accessToken: accessToken, resolver: nameResolver) {
+                                toggleReaction(reaction.emoji)
+                            }
+                            .onAppear {
+                                if ReactionDiagnosticsLogger.shared.isEnabled {
+                                    ReactionDiagnosticsLogger.shared.log(
+                                        stage: "ui",
+                                        messageId: message.id,
+                                        spaceId: nil,
+                                        createdTime: message.timestamp,
+                                        loadedVia: nil,
+                                        fields: [
+                                            "modelReactionCount": message.reactions.count,
+                                            "displayedReactionCount": message.reactions.count,
+                                            "uiMismatch": false,
+                                            "chipEmoji": reaction.emoji,
+                                            "chipCount": reaction.count,
+                                            "chipIsMine": reaction.isMine,
+                                            "chipEvent": "render",
+                                        ]
+                                    )
                                 }
                             }
                         }
                     }
-                    .frame(maxWidth: 260, alignment: message.isFromMe ? .trailing : .leading)
+                    .fixedSize(horizontal: false, vertical: true)
                     .onAppear {
                         if ReactionDiagnosticsLogger.shared.isEnabled {
                             ReactionDiagnosticsLogger.shared.log(
@@ -240,7 +236,8 @@ struct MessageBubbleView: View {
                     .font(feedTimeFont)
                     .foregroundColor(feedTimeColor)
             }
-            
+            .layoutPriority(message.reactions.isEmpty ? 0 : 1)
+
             if !message.isFromMe { Spacer() }
         }
         .padding(.horizontal)
@@ -270,11 +267,7 @@ struct MessageBubbleView: View {
                 }
                 Divider()
             }
-            ForEach(reactionHistory.menuEmojis, id: \.self) { emoji in
-                Button(emoji) {
-                    toggleReaction(emoji)
-                }
-            }
+            RecentReactionButtons { toggleReaction($0) }
             Divider()
             Button(L.str("more.reactions")) {
                 showReactionPicker = true
@@ -562,11 +555,6 @@ struct MessageBubbleView: View {
     }
 }
 
-private struct SendableDecodedImage: @unchecked Sendable {
-    let image: NSImage
-}
-
-
 /// Renders one attachment: an inline preview for images plus a download
 /// button, or a file card with icon, name and size for other files.
 struct AttachmentRow: View {
@@ -654,7 +642,7 @@ struct AttachmentRow: View {
                 isInViewport = true
                 applyCachedAspectRatio()
             }
-            .onDisappear { isInViewport = false }
+            .onDisappear { isInViewport = false; decodedImage = nil; isLoading = true }
             .onChange(of: viewportVisibility.intersectingIDs) { _ in
                 flushPendingReservedSizeIfAllowed()
             }
@@ -675,7 +663,7 @@ struct AttachmentRow: View {
                 await resolveDimensions()
                 guard !Task.isCancelled else { return }
                 // Cached bytes cost nothing to show, so they skip the delay.
-                if ImageCache.shared.get(forKey: imageCacheKey) == nil {
+                if ImagePipeline.shared.cachedPreview(for: imageCacheKey, maxPixelSize: previewPixels) == nil {
                     try? await Task.sleep(for: .seconds(Self.imageLoadDelay))
                     guard !Task.isCancelled else { return }
                 }
@@ -833,18 +821,6 @@ struct AttachmentRow: View {
             .frame(maxWidth: 320, maxHeight: 240)
     }
 
-    /// Remembers the decoded image's **pixel** size (ImageIO/bitmap, with EXIF
-    /// orientation) so the next launch can reserve the exact slot without a
-    /// network round trip. Never reads `NSImage.size` in points and never
-    /// changes the current slot size, so the feed does not reflow.
-    private func rememberDimensions(from data: Data, decodedImage: NSImage? = nil, forKey key: String) {
-        let size = ImageDimensionProbe.size(fromPartial: data)
-            ?? (decodedImage ?? NSImage(data: data)).flatMap { MediaLayout.pixelSize(of: $0) }
-        guard let size, size.width > 0, size.height > 0 else { return }
-        ImageDimensions.shared.store(size, forKey: key,
-                                     kind: attachment.isGif ? "gif" : "image")
-    }
-
     /// Applies a previously measured ratio at first appearance, so a picture
     /// whose size the background sniffer resolved before this row was created
     /// does not have to sit on the 4:3 fallback.
@@ -879,6 +855,7 @@ struct AttachmentRow: View {
             return
         }
         reservedAspectRatio = cached.width / cached.height
+        FeedDiagnostics.shared.source("imageSize", row: rowID)
         reservedDisplaySize = MediaLayout.displaySize(forPixelSize: cached)
         wasReservedFromProbe = true
     }
@@ -888,6 +865,7 @@ struct AttachmentRow: View {
         guard !viewportVisibility.shouldDeferMediaResize(for: rowID) else { return }
         guard cached.height > 0 else { return }
         reservedAspectRatio = cached.width / cached.height
+        FeedDiagnostics.shared.source("imageSize", row: rowID)
         reservedDisplaySize = MediaLayout.displaySize(forPixelSize: cached)
         wasReservedFromProbe = true
         pendingReservedPixelSize = nil
@@ -938,16 +916,17 @@ struct AttachmentRow: View {
     /// Fetches a small byte range and reads the pixel size out of the image
     /// header. Returns nil when no candidate URL yields a parsable header.
     private func probeImageDimensions() async -> CGSize? {
-        for candidate in imageCandidates() {
+        for candidate in AttachmentSource(attachment: attachment).imageCandidates() {
             if Task.isCancelled { return nil }
             var request = URLRequest(url: candidate.url)
             request.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
             if candidate.authorization == .bearer {
-                request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                AttachmentSource.authorize(&request, token: accessToken)
             }
-            guard let (data, response) = try? await URLSession.shared.data(for: request),
+            guard let (bytes, response) = try? await URLSession.shared.bytes(for: request),
                   let http = response as? HTTPURLResponse,
                   (200..<300).contains(http.statusCode),
+                  let data = try? await bytes.prefix(65536).reduce(into: Data(), { $0.append($1) }),
                   let size = ImageDimensionProbe.size(fromPartial: data) else {
                 continue
             }
@@ -956,253 +935,19 @@ struct AttachmentRow: View {
         return nil
     }
 
-    /// Decodes image bytes off the main thread so `body` never parses raw data.
-    private func decodeImage(_ data: Data) async -> NSImage? {
-        let box = await Task.detached(priority: .utility) {
-            NSImage(data: data).map { SendableDecodedImage(image: $0) }
-        }.value
-        return box?.image
+    @Environment(\.displayScale) private var displayScale
+    private var previewPixels: Int {
+        max(1, Int(ceil(max(reservedDisplaySize.width, reservedDisplaySize.height) * displayScale)))
     }
 
-    /// Loads an image preview via unified ImagePipeline (ImageIO thumbnail, decoded
-    /// in background, cached by pixel cost). Falls back to legacy full decode only
-    /// when thumbnail creation fails.
+    private var imageCacheKey: String { attachment.id }
+
     private func loadImage() async {
-        let cacheKey = imageCacheKey
-        let maxPixel = max(960, Int(max(reservedDisplaySize.width, reservedDisplaySize.height) * 2))
-
-        // Fast path: memory/disk preview cache.
-        if let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel) {
-            if Task.isCancelled { return }
-            let pixel = preview.pixelSize
-            if pixel.width > 0, pixel.height > 0 {
-                ImageDimensions.shared.store(pixel, forKey: cacheKey, kind: attachment.isGif ? "gif" : "image")
-            }
-            await MainActor.run {
-                self.decodedImage = preview.image
-                self.isLoading = false
-            }
-            return
-        }
-
-        PerfBeacon.start("Image", phase: "loadImageData")
-        do {
-            let data = try await loadImageData()
-            PerfBeacon.end("Image", phase: "loadImageData", detail: "bytes=\(data.count)")
-            if Task.isCancelled { return }
-
-            // Keep original on disk for Quick Look / re-decode; decode thumbnail via ImageIO.
-            let preview = await ImagePipeline.shared.thumbnail(for: cacheKey, maxPixelSize: maxPixel, originalData: data)
-            if let preview {
-                let pixel = preview.pixelSize
-                if pixel.width > 0, pixel.height > 0 {
-                    ImageDimensions.shared.store(pixel, forKey: cacheKey, kind: attachment.isGif ? "gif" : "image")
-                }
-                await MainActor.run {
-                    self.decodedImage = preview.image
-                    self.isLoading = false
-                }
-                return
-            }
-
-            // Fallback for formats ImageIO thumbnail can't handle.
-            ImageCache.shared.set(data, forKey: cacheKey)
-            PerfBeacon.start("Image", phase: "nsImageDecode")
-            let decoded = await decodeImage(data)
-            PerfBeacon.end("Image", phase: "nsImageDecode", detail: "fallback bytes=\(data.count)")
-            if let decoded {
-                rememberDimensions(from: data, decodedImage: decoded, forKey: cacheKey)
-                await MainActor.run {
-                    self.decodedImage = decoded
-                    self.isLoading = false
-                }
-            } else {
-                await MainActor.run { self.isLoading = false }
-            }
-        } catch {
-            PerfBeacon.end("Image", phase: "loadImageData", detail: "ERROR \(error.localizedDescription)")
-            if Task.isCancelled { return }
-            print("❌ Failed to load image: \(error)")
-            await MainActor.run { self.isLoading = false }
-        }
-    }
-
-    private var imageCacheKey: String {
-        attachmentCacheKey
-    }
-
-    private var attachmentCacheKey: String {
-        attachment.id
-    }
-
-    /// Builds the list of candidate URLs (resource name, upload token, thumbnail,
-    /// download URL — each with and without bearer auth) used to fetch the image.
-    /// Shared by the full download and by the cheap dimension probe.
-    private func imageCandidates() -> [ImageLoadCandidate] {
-        var candidates: [ImageLoadCandidate] = []
-        if let resourceName = attachment.resourceName,
-           let mediaURL = mediaURL(forResourceName: resourceName) {
-            candidates.append(ImageLoadCandidate(url: mediaURL, authorization: .bearer))
-        }
-        if let uploadToken = attachment.uploadToken,
-           let mediaURL = mediaURL(forResourceName: uploadToken) {
-            candidates.append(ImageLoadCandidate(url: mediaURL, authorization: .bearer))
-        }
-        if let uploadToken = attachment.uploadToken,
-           let downloadURL = attachmentURL(forToken: uploadToken, urlType: "DOWNLOAD_URL") {
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .none))
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .bearer))
-        }
-        if let downloadURL = attachment.url {
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .none))
-            candidates.append(ImageLoadCandidate(url: downloadURL, authorization: .bearer))
-        }
-        if let uploadToken = attachment.uploadToken,
-           let thumbnailURL = attachmentURL(forToken: uploadToken, urlType: "THUMBNAIL_URL") {
-            candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .none))
-            candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .bearer))
-        }
-        if let thumbnailURL = attachment.thumbnailURL {
-            candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .none))
-            candidates.append(ImageLoadCandidate(url: thumbnailURL, authorization: .bearer))
-        }
-        return deduplicated(candidates)
-    }
-
-    /// Downloads the image bytes, returning the first candidate that yields
-    /// something `NSImage` can decode.
-    private func loadImageData() async throws -> Data {
-        var lastError: Error?
-        for candidate in imageCandidates() {
-            do {
-                var request = URLRequest(url: candidate.url)
-                if candidate.authorization == .bearer {
-                    request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-                }
-                let (data, response) = try await URLSession.shared.data(for: request)
-                if Task.isCancelled { throw CancellationError() }
-                
-                guard let httpResponse = response as? HTTPURLResponse,
-                      (200..<300).contains(httpResponse.statusCode) else {
-                    print("❌ HTTP error for image: \((response as? HTTPURLResponse)?.statusCode ?? -1), auth: \(candidate.authorization.rawValue), url: \(candidate.url)")
-                    continue
-                }
-                
-                if NSImage(data: data) != nil {
-                    return data
-                }
-                if let redirectedData = try await loadImageDataFromAttachmentURLResponse(data) {
-                    return redirectedData
-                }
-                print("❌ Response is not an image, auth: \(candidate.authorization.rawValue), url: \(candidate.url)")
-            } catch {
-                lastError = error
-                print("❌ Failed to load image auth=\(candidate.authorization.rawValue), url=\(candidate.url): \(error)")
-            }
-        }
-        
-        throw lastError ?? URLError(.badServerResponse)
-    }
-
-    private struct ImageLoadCandidate {
-        let url: URL
-        let authorization: AuthorizationMode
-    }
-
-    private enum AuthorizationMode: String {
-        case none
-        case bearer
-    }
-
-    /// Removes candidate entries that appear more than once (same auth + URL).
-    private func deduplicated(_ candidates: [ImageLoadCandidate]) -> [ImageLoadCandidate] {
-        var seen = Set<String>()
-        var result: [ImageLoadCandidate] = []
-        for candidate in candidates {
-            let key = "\(candidate.authorization.rawValue)|\(candidate.url.absoluteString)"
-            guard !seen.contains(key) else { continue }
-            seen.insert(key)
-            result.append(candidate)
-        }
-        return result
-    }
-
-    /// Builds a `chat.googleapis.com/v1/media/*` download URL for a resource name.
-    private func mediaURL(forResourceName resourceName: String) -> URL? {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "chat.googleapis.com"
-        components.path = "/v1/media/" + resourceName
-        components.queryItems = [URLQueryItem(name: "alt", value: "media")]
-        return components.url
-    }
-
-    /// Builds a `chat.google.com/api/get_attachment_url` URL for an attachment token.
-    private func attachmentURL(forToken token: String, urlType: String) -> URL? {
-        var components = URLComponents()
-        components.scheme = "https"
-        components.host = "chat.google.com"
-        components.path = "/api/get_attachment_url"
-        components.queryItems = [
-            URLQueryItem(name: "url_type", value: urlType),
-            URLQueryItem(name: "content_type", value: attachment.mimeType),
-            URLQueryItem(name: "attachment_token", value: token),
-            URLQueryItem(name: "auto", value: "true")
-        ]
-        return components.url
-    }
-
-    /// Tries to interpret a non-image response as a JSON/URL wrapper that points
-    /// at the real attachment URL, then loads the data from there.
-    private func loadImageDataFromAttachmentURLResponse(_ data: Data) async throws -> Data? {
-        if let payload = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let urlString = payload["url"] as? String
-                ?? payload["downloadUrl"] as? String
-                ?? payload["download_url"] as? String
-            if let urlString, let url = URL(string: urlString) {
-                return try await loadImageData(fromResolvedURL: url)
-            }
-        }
-        
-        guard let text = String(data: data, encoding: .utf8),
-              let url = firstURL(in: text) else {
-            return nil
-        }
-        
-        return try await loadImageData(fromResolvedURL: url)
-    }
-
-    /// Downloads image data from a resolved URL, trying bearer auth and anonymous
-    /// requests depending on whether the host is a Google API domain.
-    private func loadImageData(fromResolvedURL url: URL) async throws -> Data? {
-        let authorizationModes: [AuthorizationMode] = url.host?.contains("googleapis.com") == true
-            ? [.bearer, .none]
-            : [.none, .bearer]
-        
-        for authorization in authorizationModes {
-            var request = URLRequest(url: url)
-            if authorization == .bearer {
-                request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            }
-            
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse,
-                  (200..<300).contains(httpResponse.statusCode),
-                  NSImage(data: data) != nil else {
-                continue
-            }
-            return data
-        }
-        return nil
-    }
-
-    /// Extracts the first HTTP(S) link found inside a text payload.
-    private func firstURL(in text: String) -> URL? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
-            return nil
-        }
-        let range = NSRange(location: 0, length: text.utf16.count)
-        return detector.firstMatch(in: text, range: range)?.url
+        let preview = try? await ImagePipeline.shared.thumbnail(for: attachment, token: accessToken, maxPixelSize: previewPixels)
+        guard !Task.isCancelled else { return }
+        FeedDiagnostics.shared.source("image", row: rowID, changed: preview != nil)
+        decodedImage = preview?.image
+        isLoading = false
     }
 
     /// Resolves the real file size of an attachment: uses the caller-provided
@@ -1232,7 +977,7 @@ struct AttachmentRow: View {
     private func fetchContentLength(from url: URL) async -> Int64 {
         var headRequest = URLRequest(url: url)
         headRequest.httpMethod = "HEAD"
-        headRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        AttachmentSource.authorize(&headRequest, token: accessToken)
         headRequest.timeoutInterval = 10
         if let (_, response) = try? await URLSession.shared.data(for: headRequest),
            let http = response as? HTTPURLResponse,
@@ -1245,9 +990,9 @@ struct AttachmentRow: View {
 
         var rangeRequest = URLRequest(url: url)
         rangeRequest.setValue("bytes=0-0", forHTTPHeaderField: "Range")
-        rangeRequest.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        AttachmentSource.authorize(&rangeRequest, token: accessToken)
         rangeRequest.timeoutInterval = 10
-        guard let (_, response) = try? await URLSession.shared.data(for: rangeRequest),
+        guard let (_, response) = try? await URLSession.shared.bytes(for: rangeRequest),
               let http = response as? HTTPURLResponse,
               let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
               let total = totalSize(from: contentRange) else {
@@ -1268,25 +1013,8 @@ struct AttachmentRow: View {
         AttachmentSavePanel.save(name: attachment.name, load: attachmentData)
     }
 
-    private func attachmentData() async throws -> Data {
-        let key = attachmentCacheKey
-        if let data = AttachmentCache.shared.get(forKey: key) { return data }
-        let data: Data
-        if attachment.isImage {
-            if let cached = ImagePipeline.shared.originalData(for: key) { return cached }
-            data = try await loadImageData()
-        } else {
-            guard let url = attachment.resourceName.flatMap(mediaURL(forResourceName:)) ?? attachment.url
-            else { throw URLError(.badURL) }
-            var request = URLRequest(url: url)
-            request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-            let (bytes, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode)
-            else { throw URLError(.badServerResponse) }
-            data = bytes
-        }
-        AttachmentCache.shared.set(data, forKey: key)
-        return data
+    private func attachmentData() async throws -> URL {
+        try await AttachmentStore.shared.file(attachment, token: accessToken)
     }
 
     /// Picks an SF Symbol icon name based on the attachment MIME type.
@@ -1317,5 +1045,29 @@ struct AttachmentRow: View {
     /// Formats a byte count using the system file-size formatter.
     private func formatBytes(_ bytes: Int64) -> String {
         Self.byteFormatter.string(fromByteCount: bytes)
+    }
+}
+
+/// Choosing a reaction changes menu history, not every bubble in the feed.
+private struct RecentReactionButtons: View {
+    @ObservedObject private var history = ReactionHistoryStore.shared
+    let select: (String) -> Void
+
+    var body: some View {
+        ForEach(history.menuEmojis, id: \.self) { emoji in
+            Button(emoji) { select(emoji) }
+        }
+    }
+}
+
+private struct FeedAvatar: View {
+    @ObservedObject var resolver: NameResolver
+    let sender: String
+    let fallback: URL?
+    let name: String
+    let token: String
+
+    var body: some View {
+        AvatarImage(url: resolver.avatarURL(for: sender) ?? fallback, name: name, accessToken: token)
     }
 }

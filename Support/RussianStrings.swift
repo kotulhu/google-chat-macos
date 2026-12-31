@@ -7,6 +7,10 @@ import Foundation
 public enum RussianStrings {
     /// Key-value mapping shared with the localization coordinator (`L`).
     public static let dict: [String: String] = [
+        "motion.menu": "Диагностика ленты",
+        "motion.enabled": "Записывать смещения",
+        "motion.mark": "Отметить скачок",
+        "motion.folder": "Открыть папку журналов",
         // App menu
         "about": "О программе",
         "settings": "Настройки...",
@@ -202,11 +206,13 @@ public enum RussianStrings {
         "add.custom.icon.error.duplicate": "Это имя уже занято — попробуйте другое.",
         "add.custom.icon.scope.failed": "Доступ к кастомным эмодзи не предоставлен",
         "image.open": "Открыть изображение",
+        "image.controls": "Колесо мыши меняет масштаб. Зажмите левую кнопку и перетащите увеличенное изображение.",
         "image.fit": "Вписать в окно",
         "image.previewOnly": "Доступна только миниатюра",
         "download": "Скачать",
         "loading": "Загрузка...",
         "load.failed": "Не удалось загрузить",
+        "history.latest": "К последним",
         "history.load.previous": "Загрузить предыдущие",
         "date.yesterday": "'Вчера, ' HH:mm",
 

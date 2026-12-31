@@ -12,6 +12,7 @@ extension Notification.Name {
 struct ChatSandboxApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var authManager = GoogleAuthManager()
+    @AppStorage(FeedDiagnostics.key) private var motionLogging = true
     @State private var showAbout = false
 #if DEBUG
     @AppStorage("feedScrollMode") private var feedScrollMode: String = FeedScrollMode.newRules.rawValue
@@ -48,6 +49,20 @@ struct ChatSandboxApp: App {
             CommandGroup(replacing: .appSettings) {
                 SettingsLink { Text(L.str("settings")) }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+            CommandMenu(L.str("motion.menu")) {
+                Toggle(L.str("motion.enabled"), isOn: Binding(
+                    get: { motionLogging },
+                    set: { FeedDiagnostics.shared.setEnabled($0) }
+                ))
+                Button(L.str("motion.mark")) { FeedDiagnostics.shared.mark() }
+                    .keyboardShortcut("j", modifiers: [.command, .option])
+                    .disabled(!motionLogging)
+                Button(L.str("motion.folder")) {
+                    let folder = FeedDiagnostics.directory
+                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    NSWorkspace.shared.open(folder)
+                }
             }
             #if DEBUG
             CommandMenu("Debug") {

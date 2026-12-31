@@ -220,7 +220,7 @@ class GoogleChatService {
     /// Alongside the display-ready `Message` list, every page also carries the
     /// per-message record for the local SQLite history (raw JSON + deletion
     /// flag), so each call site can persist what it already received.
-    func fetchMessages(spaceId: String, pageSize: Int = 100, pageToken: String? = nil, threadName: String? = nil) async throws -> MessagePage {
+    func fetchMessages(spaceId: String, pageSize: Int = 100, pageToken: String? = nil, threadName: String? = nil, before: Date? = nil) async throws -> MessagePage {
         var components = URLComponents(string: "\(baseURL)\(spaceId)/messages")
         var queryItems = [
             URLQueryItem(name: "pageSize", value: "\(pageSize)"),
@@ -229,7 +229,12 @@ class GoogleChatService {
         if let pageToken, !pageToken.isEmpty {
             queryItems.append(URLQueryItem(name: "pageToken", value: pageToken))
         }
-        if let threadName, !threadName.isEmpty {
+        if let before {
+            let formatter = ISO8601DateFormatter()
+            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            let stamp = formatter.string(from: before)
+            queryItems.append(URLQueryItem(name: "filter", value: "createTime < \"\(stamp)\""))
+        } else if let threadName, !threadName.isEmpty {
             queryItems.append(URLQueryItem(name: "filter", value: "thread.name = \(threadName)"))
         }
         components?.queryItems = queryItems
@@ -743,7 +748,7 @@ class GoogleChatService {
     
     /// Uploads a local file as an attachment and returns the upload token.
     func uploadFile(fileURL: URL, to spaceId: String) async throws -> String {
-        let fileData = try Data(contentsOf: fileURL)
+
         let fileName = fileURL.lastPathComponent
         let mimeType = guessMimeType(from: fileName)
         
@@ -759,9 +764,7 @@ class GoogleChatService {
         request.httpMethod = "POST"
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue(mimeType, forHTTPHeaderField: "Content-Type")
-        request.httpBody = fileData
-        
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.upload(for: request, fromFile: fileURL)
         guard let httpResponse = response as? HTTPURLResponse,
               (200..<300).contains(httpResponse.statusCode) else {
             let body = String(data: data, encoding: .utf8) ?? ""
@@ -1012,25 +1015,6 @@ class GoogleChatService {
         }
     }
     
-    /// Downloads attachment bytes by resource name through the media API.
-    func downloadAttachment(resourceName: String) async throws -> Data {
-        let urlString = "https://chat.googleapis.com/v1/media/\(resourceName)?alt=media"
-        guard let url = URL(string: urlString) else {
-            throw URLError(.badURL)
-        }
-        
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        
-        let (data, response) = try await URLSession.shared.data(for: request)
-        
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            throw URLError(.badServerResponse)
-        }
-        return data
-    }
-
     /// Sniffs image pixel size (EXIF-normalized) by reading only the beginning
     /// of the resource. Uses Range request first; if the server ignores Range /
     /// returns 200 or redirects, reads the stream incrementally and stops as

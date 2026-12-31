@@ -23,10 +23,19 @@ enum AttachmentFile {
 
     @discardableResult
     static func write(_ data: Data, to url: URL) throws -> URL {
+        try save(to: url) { try data.write(to: $0, options: .withoutOverwriting) }
+    }
+
+    @discardableResult
+    static func copy(_ source: URL, to url: URL) throws -> URL {
+        try save(to: url) { try FileManager.default.copyItem(at: source, to: $0) }
+    }
+
+    private static func save(to url: URL, write: (URL) throws -> Void) throws -> URL {
         var candidate = available(url)
         while true {
             do {
-                try data.write(to: candidate, options: .withoutOverwriting)
+                try write(candidate)
                 return candidate
             } catch CocoaError.fileWriteFileExists {
                 // Another download may have claimed the same name after the panel closed.

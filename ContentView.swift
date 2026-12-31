@@ -510,7 +510,7 @@ struct ChatDetailView: View {
             Spacer()
             
             MessagePinsButton(model: chatVM, space: space.id) { row in
-                guard chatVM.conversationMessages.contains(where: { $0.id == row.id }),
+                guard chatVM.feed.rows.contains(where: { $0.id == row.id }),
                       let scrollProxy else {
                     pinPreview = row
                     return
@@ -564,7 +564,7 @@ struct ChatDetailView: View {
     // Freeze the boundary for this visit. New receipts and polls only update the count.
     @MainActor private func restoreReadingPosition(_ proxy: ScrollViewProxy) async {
         guard !positioned, chatVM.readyFeedID == space.id, !chatVM.messages.isEmpty else { return }
-        let boundary = ReadingBoundary(newestFirst: chatVM.conversationMessages,
+        let boundary = ReadingBoundary(oldestFirst: chatVM.feed.rows,
                                        lastRead: chatVM.loadLastReadTimestamp(for: space.id))
         firstUnreadID = boundary.firstUnread
         var target = boundary.lastRead ?? firstUnreadID ?? Self.feedBottomID
@@ -587,6 +587,9 @@ struct ChatDetailView: View {
             feedAnchor.beginProgrammaticScroll()
             proxy.scrollTo(target, anchor: target == Self.feedBottomID ? .bottom : .top)
         }
+        if FeedScrollMode.current() == .newRules {
+            feedAnchor.handle(openingLayout, proxy: proxy, geometry: chatVM.feed.geometry)
+        }
         positioned = true
         openingLayout = FeedLayoutSnapshot()
     }
@@ -595,11 +598,14 @@ struct ChatDetailView: View {
     /// preloader overlay.
     private var messageList: some View {
         let memberAvatars = memberAvatarURLs
+        let names = mentionDisplayNames
+        let feed = chatVM.feed
         return ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: FeedGeometry.spacing) {
                     topHistoryBar
-                    ForEach(chatVM.conversationMessages.reversed()) { message in
+                    ForEach(feed.rows) { row in
+                        let message = row.message
                         VStack(alignment: .leading, spacing: 4) {
                             if message.id == firstUnreadID {
                                 HStack {
@@ -610,9 +616,9 @@ struct ChatDetailView: View {
                                 .foregroundStyle(Color.accentColor)
                                 .padding(.vertical, 8)
                             }
-                            messageRow(message, proxy: proxy, memberAvatars: memberAvatars)
-                            if chatVM.isThreadExpanded(message.threadName) {
-                                threadRepliesView(for: message, proxy: proxy, memberAvatars: memberAvatars)
+                            messageRow(row, names: names, memberAvatars: memberAvatars)
+                            if !message.isThreadReply && chatVM.isThreadExpanded(message.threadName) {
+                                threadRepliesView(for: message, names: names, memberAvatars: memberAvatars)
                             }
                             threadExpander(for: message)
                         }
@@ -636,19 +642,18 @@ struct ChatDetailView: View {
             .feedViewportReporter()
             .coordinateSpace(name: FeedCoordinateSpace.name)
             .onPreferenceChange(FeedLayoutKey.self) { snapshot in
-                guard positioned else {
-                    openingLayout = snapshot
-                    return
-                }
-                feedAnchor.handle(snapshot, proxy: proxy)
-                let pinned = feedAnchor.isPinnedToBottom
-                if pinFeedToBottom != pinned {
-                    DispatchQueue.main.async {
-                        pinFeedToBottom = pinned
+                DispatchQueue.main.async {
+                    guard chatVM.selectedSpace?.id == space.id else { return }
+                    guard positioned else {
+                        openingLayout = snapshot
+                        return
                     }
+                    feedAnchor.handle(snapshot, proxy: proxy, geometry: feed.geometry)
+                    let pinned = feedAnchor.isPinnedToBottom
+                    if pinFeedToBottom != pinned { pinFeedToBottom = pinned }
                 }
             }
-            .onChange(of: feedScrollBridge.state) { _ in
+            .onChange(of: feedScrollBridge.state) {
                 feedAnchor.updateVisibilityFromBridgeState()
             }
 #if DEBUG
@@ -682,7 +687,7 @@ struct ChatDetailView: View {
                 }
 #endif
             }
-            .onChange(of: chatVM.conversationMessages) { _ in
+            .onChange(of: feed.orderRevision) { _ in
                 PerfBeacon.mark("Render", phase: "messagesChanged", detail: "count=\(chatVM.messages.count)")
                 if positioned && pinFeedToBottom {
                     // New rules: never programmatic scroll during user scroll/inertia.
@@ -694,7 +699,7 @@ struct ChatDetailView: View {
                                 messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
                                 fields: [
                                     "event": "programmatic_scroll",
-                                    "source": "onChange_conversationMessages",
+                                    "source": "onChange_feedOrder",
                                     "action": "skipped_user_scrolling",
                                     "mode": FeedScrollMode.current().rawValue,
                                     "isPinnedToBottom": pinFeedToBottom
@@ -715,7 +720,7 @@ struct ChatDetailView: View {
                                 messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
                                 fields: [
                                     "event": "programmatic_scroll",
-                                    "source": "onChange_conversationMessages",
+                                    "source": "onChange_feedOrder",
                                     "action": "delegated_to_anchor_controller",
                                     "mode": FeedScrollMode.current().rawValue,
                                     "isPinnedToBottom": pinFeedToBottom,
@@ -739,7 +744,7 @@ struct ChatDetailView: View {
                             messageId: nil, spaceId: space.id, createdTime: nil, loadedVia: nil,
                             fields: [
                                 "event": "programmatic_scroll",
-                                "source": "onChange_conversationMessages",
+                                "source": "onChange_feedOrder",
                                 "action": "proxy_scrollTo_bottomSentinel",
                                 "mode": FeedScrollMode.current().rawValue,
                                 "isPinnedToBottom": pinFeedToBottom,
@@ -950,9 +955,19 @@ struct ChatDetailView: View {
     private var jumpToNewestButton: some View {
         let unread = chatVM.unreadCount(for: space.id)
         return Button {
-            scrollToNewestMessage()
+            if chatVM.browsingHistory {
+                Task {
+                    await chatVM.loadMessages(for: space)
+                    guard chatVM.selectedSpace?.id == space.id else { return }
+                    await Task.yield()
+                    scrollToNewestMessage()
+                }
+            } else {
+                scrollToNewestMessage()
+            }
         } label: {
             HStack(spacing: 5) {
+                if chatVM.browsingHistory { Text(L.str("history.latest")) }
                 Image(systemName: unread > 0 ? "arrow.down.circle.fill" : "arrow.down.to.line")
                 if unread > 0 {
                     Text("\(unread)")
@@ -1002,77 +1017,72 @@ struct ChatDetailView: View {
         scrollProxy?.scrollTo(Self.feedBottomID, anchor: .bottom)
     }
 
-    /// Avatar URLs from the space's membership list, keyed by `users/...` id.
-    /// Used as a fallback in the feed when the People API has no photo for a
-    /// sender but the members endpoint does.
-    private var memberAvatarURLs: [String: URL] {
-        var map: [String: URL] = [:]
-        for member in chatVM.currentSpaceMembers {
-            if let url = member.avatarURL {
-                map[member.id] = url
-            }
-        }
-        return map
-    }
+    private var memberAvatarURLs: [String: URL] { chatVM.memberAvatars }
 
     /// One message row bound to the scroll context, so the huge init call does
     /// not burden the body's type checker.
-    private func messageRow(_ message: Message, proxy: ScrollViewProxy, memberAvatars: [String: URL]) -> some View {
+    private func messageRow(_ row: FeedRow, names: [String: String], memberAvatars: [String: URL]) -> some View {
+        let message = row.message
         let pin = chatVM.pinCache[space.id]?.items.first { $0.message == message.id }
-        return MessageBubbleView(
-            message: message,
-            accessToken: chatVM.accessToken,
-            onSenderTap: { userId in
-                Task { await chatVM.openDirectChat(with: userId) }
-            },
-            mentionDisplayNames: mentionDisplayNames,
-            onViewportVisible: { messageId in
-                chatVM.markReactionViewportVisible(id: messageId)
-            },
-            onViewportHidden: { messageId in
-                chatVM.markReactionViewportHidden(id: messageId)
-            },
-            onToggleReaction: { messageId, emoji in
-                await chatVM.toggleReaction(messageId: messageId, emoji: emoji)
-            },
-            onEdit: { message in
-                editingMessage = message
-                editingText = message.text
-            },
-            onDelete: { message in
-                Task { await chatVM.deleteMessage(message) }
-            },
-            pinned: pin != nil,
-            onChangePin: {
-                Task { await chatVM.changePin(message.id, in: space.id, remove: pin) }
-            },
-            onQuote: { message in
-                quotedDraft = message
-            },
-            onReplyInThread: { message in
-                chatVM.beginThreadReply(to: message)
-                newMessageText = ""
-            },
-            threadActionTitle: chatVM.threadActionTitle(for: message),
-            hasUnreadThreadReplies: chatVM.hasUnreadReplies(for: message, in: space.id),
-            onAddCustomIcon: {
-                isAddCustomEmojiOpen = true
-            },
-            resolveQuotedMessage: { quotedId in
-                chatVM.messages.first { $0.id == quotedId }
-            },
-            onQuoteTap: { quotedId in
-                pinFeedToBottom = false
-                feedAnchor.beginProgrammaticScroll()
-                withAnimation(.easeInOut(duration: 0.25)) {
-                    scrollProxy?.scrollTo(quotedId, anchor: .center)
-                }
-            },
-            viewportVisibility: feedAnchor.visibility,
-            nameResolver: chatVM.nameResolver,
-            myUserID: chatVM.myUserId,
-            memberAvatarURLs: memberAvatars
-        )
+        let title = chatVM.threadActionTitle(for: message)
+        let unread = chatVM.hasUnreadReplies(for: message, in: space.id)
+        return FeedBubble(row: row, pin: pin, title: title, unread: unread,
+                          token: chatVM.accessToken, user: chatVM.myUserId,
+                          names: names, avatars: memberAvatars) {
+            MessageBubbleView(
+                message: message,
+                accessToken: chatVM.accessToken,
+                onSenderTap: { userId in
+                    Task { await chatVM.openDirectChat(with: userId) }
+                },
+                mentionDisplayNames: names,
+                onViewportVisible: { messageId in
+                    chatVM.markReactionViewportVisible(id: messageId)
+                },
+                onViewportHidden: { messageId in
+                    chatVM.markReactionViewportHidden(id: messageId)
+                },
+                onToggleReaction: { messageId, emoji in
+                    await chatVM.toggleReaction(messageId: messageId, emoji: emoji)
+                },
+                onEdit: { message in
+                    editingMessage = message
+                    editingText = message.text
+                },
+                onDelete: { message in
+                    Task { await chatVM.deleteMessage(message) }
+                },
+                pinned: pin != nil,
+                onChangePin: {
+                    Task { await chatVM.changePin(message.id, in: space.id, remove: pin) }
+                },
+                onQuote: { message in
+                    quotedDraft = message
+                },
+                onReplyInThread: { message in
+                    chatVM.beginThreadReply(to: message)
+                    newMessageText = ""
+                },
+                threadActionTitle: title,
+                hasUnreadThreadReplies: unread,
+                onAddCustomIcon: {
+                    isAddCustomEmojiOpen = true
+                },
+                resolveQuotedMessage: { _ in row.quote },
+                onQuoteTap: { quotedId in
+                    pinFeedToBottom = false
+                    feedAnchor.beginProgrammaticScroll()
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy?.scrollTo(quotedId, anchor: .center)
+                    }
+                },
+                viewportVisibility: feedAnchor.visibility,
+                nameResolver: chatVM.nameResolver,
+                myUserID: chatVM.myUserId,
+                memberAvatarURLs: memberAvatars
+            )
+        }
+        .equatable()
         .modifier(MessageReadObserver(enabled: positioned, messageID: message.id) {
             chatVM.markMessageAsRead(message, in: space.id)
         })
@@ -1080,16 +1090,16 @@ struct ChatDetailView: View {
 
     /// The replies of a thread, rendered nested under their root and indented,
     /// matching the Google Chat layout.
-    private func threadRepliesView(for root: Message, proxy: ScrollViewProxy, memberAvatars: [String: URL]) -> some View {
+    private func threadRepliesView(for root: Message, names: [String: String], memberAvatars: [String: URL]) -> some View {
         let threadName = root.threadName ?? ""
-        let replies = chatVM.replies(inThreadNamed: threadName)
+        let replies = chatVM.feed.replies[threadName] ?? []
         return VStack(alignment: .leading, spacing: 4) {
             ForEach(replies) { reply in
                 HStack(alignment: .top, spacing: 0) {
                     RoundedRectangle(cornerRadius: 1.5)
                         .fill(Color.accentColor.opacity(0.35))
                         .frame(width: 2)
-                    messageRow(reply, proxy: proxy, memberAvatars: memberAvatars)
+                    messageRow(reply, names: names, memberAvatars: memberAvatars)
                         .padding(.leading, 8)
                 }
                 // Keeps quote jumps and the scroll anchor working for replies,
@@ -1508,13 +1518,8 @@ if scheduleSendLater, chatVM.threadReplyTarget == nil {
         }
     }
     
-    /// Resolves the display title shown for every space member mention.
-    private var mentionDisplayNames: [String: String] {
-        Dictionary(uniqueKeysWithValues: chatVM.currentSpaceMembers.map { user in
-            (user.id, user.displayTitle)
-        })
-    }
-    
+    private var mentionDisplayNames: [String: String] { chatVM.memberNames }
+
     /// Unique, sorted list of e-mails (or display titles) of the space members.
     private var memberEmails: [String] {
         Array(Set(chatVM.currentSpaceMembers
@@ -1570,17 +1575,38 @@ private struct MessageReadObserver: ViewModifier {
     }
 }
 
+private struct FeedBubble: View, Equatable {
+    let row: FeedRow
+    let pin: MessagePin?
+    let title: String
+    let unread: Bool
+    let token: String
+    let user: String
+    let names: [String: String]
+    let avatars: [String: URL]
+    let build: () -> MessageBubbleView
+
+    // Compare actual inputs, not the action closures recreated by the parent.
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.row === rhs.row && lhs.pin == rhs.pin && lhs.title == rhs.title &&
+        lhs.unread == rhs.unread && lhs.token == rhs.token && lhs.user == rhs.user &&
+        lhs.names == rhs.names && lhs.avatars == rhs.avatars
+    }
+
+    var body: some View { build() }
+}
+
 private struct ReadingBoundary {
     let lastRead: String?
     let firstUnread: String?
 
-    init(newestFirst rows: [Message], lastRead mark: Date?) {
-        guard let mark, let first = rows.last(where: { !$0.isFromMe && $0.timestamp > mark }) else {
+    init(oldestFirst rows: [FeedRow], lastRead mark: Date?) {
+        guard let mark, let first = rows.first(where: { !$0.message.isFromMe && $0.message.timestamp > mark }) else {
             lastRead = nil
             firstUnread = nil
             return
         }
         firstUnread = first.id
-        lastRead = rows.first(where: { $0.timestamp <= mark })?.id
+        lastRead = rows.last(where: { $0.message.timestamp <= mark })?.id
     }
 }

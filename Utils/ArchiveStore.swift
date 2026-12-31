@@ -150,21 +150,21 @@ actor ArchiveStore {
     /// attachment id (ignored when a same-size copy already exists). Returns
     /// the stored file name, or nil when there is nothing to store.
     @discardableResult
-    func storeMedia(data: Data, attachmentId: String, mimeType: String, originalName: String) -> String? {
-        guard !attachmentId.isEmpty, !data.isEmpty else { return nil }
+    func storeMedia(file: URL, attachmentId: String, mimeType: String, originalName: String) -> String? {
+        guard !attachmentId.isEmpty, let count = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return nil }
         if let existing = mediaEntries[attachmentId],
-           existing.size == Int64(data.count),
+           existing.size == Int64(count),
            FileManager.default.fileExists(atPath: mediaDir.appendingPathComponent(existing.storedName).path) {
             return existing.storedName
         }
         let storedName = Self.mediaStoredName(for: attachmentId, mimeType: mimeType, originalName: originalName)
         let url = mediaDir.appendingPathComponent(storedName)
-        guard (try? data.write(to: url, options: [.atomic])) != nil else { return nil }
+        guard (try? FileManager.default.copyItem(at: file, to: url)) != nil else { return nil }
         mediaEntries[attachmentId] = MediaEntry(
             attachmentId: attachmentId,
             originalName: originalName,
             contentType: mimeType,
-            size: Int64(data.count),
+            size: Int64(count),
             storedName: storedName
         )
         scheduleFlush()
@@ -176,10 +176,10 @@ actor ArchiveStore {
         mediaEntries[attachmentId]?.storedName
     }
 
-    /// Raw bytes of a stored media file, or nil when missing (pure disk read).
-    nonisolated func mediaData(storedName: String) -> Data? {
+    /// Disk URL of a stored media file, or nil when missing (pure disk read).
+    nonisolated func mediaFile(storedName: String) -> URL? {
         let url = mediaDir.appendingPathComponent(storedName)
-        return try? Data(contentsOf: url)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     /// Deterministic file name inside `media/` for an attachment id.

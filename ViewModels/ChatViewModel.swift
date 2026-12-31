@@ -10,12 +10,20 @@ class ChatViewModel: NSObject,ObservableObject {
     @Published private(set) var pinCache: [String: PinCache] = [:]
     @Published var spaces: [ChatSpace] = []
     /// Messages of the currently selected space.
-    @Published var messages: [Message] = []
+    @Published var messages: [Message] = [] {
+        didSet {
+            feedPipeline.invalidate()
+            invalidateThreadInfo()
+        }
+    }
     /// The currently open chat.
     @Published var selectedSpace: ChatSpace? {
         didSet {
             if oldValue?.id != selectedSpace?.id {
+                FeedDiagnostics.shared.select(selectedSpace?.id)
                 readyFeedID = nil
+                browsingHistory = false
+                hasMoreMessages = true
                 openingTime = Date()
                 needsInitialPage = true
             }
@@ -35,7 +43,20 @@ class ChatViewModel: NSObject,ObservableObject {
     /// Localized export failure message.
     @Published var exportError: String?
     /// Members of `selectedSpace`.
-    @Published var currentSpaceMembers: [ChatUser] = []
+    private(set) var memberNames: [String: String] = [:]
+    private(set) var memberAvatars: [String: URL] = [:]
+    @Published var currentSpaceMembers: [ChatUser] = [] {
+        didSet {
+            var names = [String: String]()
+            var avatars = [String: URL]()
+            for member in currentSpaceMembers {
+                names[member.id] = member.displayTitle
+                avatars[member.id] = member.avatarURL
+            }
+            memberNames = names
+            memberAvatars = avatars
+        }
+    }
     
     private var chatService: GoogleChatService?
     private weak var authManager: GoogleAuthManager?
@@ -57,8 +78,8 @@ class ChatViewModel: NSObject,ObservableObject {
     @Published private(set) var hasMoreMessages = true
     /// True while an older-page request is in flight (drives the top-of-feed spinner).
     @Published private(set) var isLoadingPreviousMessages = false
-    /// Cursor for continuing the current space's message history backwards.
-    private var messagesPageToken: String?
+    /// The newest rows have been displaced by an older page.
+    @Published private(set) var browsingHistory = false
     
     private var sentNotificationIds = Set<String>()
     @Published private var threadReadMarks: [String: Date] = [:]
@@ -68,17 +89,14 @@ class ChatViewModel: NSObject,ObservableObject {
         let threadName: String
     }
 
-    /// Bumped whenever anything that affects a feed row's thread label can
-    /// change (messages, fetched replies, expansion/loading flags, read marks).
-    /// The per-thread index is rebuilt once for each new revision instead of
-    /// being recomputed by every row during layout.
-    private var threadInfoRevision = 0
-    private var cachedThreadInfoRevision = -1
-    private var threadRepliesByThread: [String: [Message]] = [:]
-    private var unreadRepliesByThread: [ThreadUnreadKey: Int] = [:]
+    private let feedPipeline = FeedPipeline()
+    var feed: FeedSnapshot {
+        feedPipeline.ingest(space: selectedSpace?.id, messages: messages, fetched: threadReplies)
+    }
 
+    private var unreadRepliesByThread: [ThreadUnreadKey: Int] = [:]
     private func invalidateThreadInfo() {
-        threadInfoRevision &+= 1
+        unreadRepliesByThread.removeAll(keepingCapacity: true)
     }
 
     /// Newest incoming message timestamp already observed per space this
@@ -133,11 +151,6 @@ class ChatViewModel: NSObject,ObservableObject {
         await self?.loadReactions(for: messageId, force: true)
     }
 
-#if DEBUG
-    /// Shadow feed diff pipeline (Step 3): computes diff/rows in background,
-    /// logs #if DEBUG summary, never drives the live feed/scroll.
-    private let feedPipeline = FeedPipeline()
-#endif
 
     // MARK: - Reaction load state machine & queue
 
@@ -614,7 +627,7 @@ class ChatViewModel: NSObject,ObservableObject {
         pollTimer = Timer.scheduledTimer(withTimeInterval: mode.activeInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, self.selectedSpace?.id == space.id, self.pollTimer != nil,
-                      mode == ChatSyncMode.current else { return }
+                      !self.browsingHistory, !self.isLoadingPreviousMessages, mode == ChatSyncMode.current else { return }
                 if mode == .polling {
                     await self.loadMessages(for: space)
                 } else if self.eventTask == nil {
@@ -643,6 +656,7 @@ class ChatViewModel: NSObject,ObservableObject {
             guard !Task.isCancelled, selectedSpace?.id == space.id, service === chatService,
                   generation == messageLoadGeneration[space.id] else { return }
             if syncWarning != nil { syncWarning = nil }
+            FeedDiagnostics.shared.source("events", changed: !page.history.isEmpty || !events.removed.isEmpty || !events.reactionTargets.isEmpty, count: page.history.count)
             pendingReactionIDs.formUnion(events.reactionTargets)
             pendingReactionIDs.subtract(events.removed)
             if !page.history.isEmpty || !events.removed.isEmpty {
@@ -700,7 +714,9 @@ class ChatViewModel: NSObject,ObservableObject {
                 removed.contains(row.id) ? nil : updates[row.id] ?? row
             }
         }
-        let merged = events.merging(updates, into: messages)
+        let combined = events.merging(updates, into: messages)
+        if combined.count > FeedWindow.limit { hasMoreMessages = true }
+        let merged = FeedWindow.latest(combined)
         if messages != merged { messages = merged }
         invalidateThreadInfo()
         MessageCache.shared.set(merged, forSpaceId: space.id)
@@ -867,7 +883,7 @@ class ChatViewModel: NSObject,ObservableObject {
         let targets = spaces.enumerated().compactMap { offset, space -> ChatSpace? in
             guard !sidebarInFlight.contains(space.id) else { return nil }
             if scheduled {
-                if space.id == selectedSpace?.id && pollTimer != nil { return nil }
+                if space.id == selectedSpace?.id && pollTimer != nil && !browsingHistory { return nil }
                 guard schedule.due(rank: offset + 1, lastMessage: space.lastMessageTimestamp,
                                    checked: sidebarChecked[space.id]) else { return nil }
             }
@@ -893,7 +909,7 @@ class ChatViewModel: NSObject,ObservableObject {
                 guard service === chatService else { continue }
                 sidebarInFlight.remove(spaceId)
                 guard !messages.isEmpty else { continue }
-                if scheduled && spaceId == selectedSpace?.id && pollTimer != nil { continue }
+                if scheduled && spaceId == selectedSpace?.id && pollTimer != nil && !browsingHistory { continue }
                 await syncIncomingState(messages, for: spaceId, notify: true)
             }
         }
@@ -1035,7 +1051,7 @@ class ChatViewModel: NSObject,ObservableObject {
         reconcileMentions(messages, index: index)
         // A short background poll must not truncate the open feed's unread count.
         var fullBatch = messages
-        if messagesSpaceId == spaceId, let oldest = messages.last?.timestamp {
+        if !browsingHistory, messagesSpaceId == spaceId, let oldest = messages.last?.timestamp {
             fullBatch += self.messages.filter { $0.timestamp < oldest }
         }
         var count = unreadCount(from: fullBatch, index: index)
@@ -1099,6 +1115,12 @@ class ChatViewModel: NSObject,ObservableObject {
         PerfBeacon.start("Lenta", phase: "loadMessages")
         guard let service = chatService, selectedSpace?.id == space.id else { return }
 
+        if browsingHistory {
+            browsingHistory = false
+            messagesSpaceId = nil
+            needsInitialPage = true
+            resetThreadState()
+        }
         let generation = (messageLoadGeneration[space.id] ?? 0) + 1
         messageLoadGeneration[space.id] = generation
         let isSameSpaceFeed = messagesSpaceId == space.id && !messages.isEmpty
@@ -1158,14 +1180,6 @@ class ChatViewModel: NSObject,ObservableObject {
             invalidateThreadInfo()
             messagesSpaceId = space.id
 
-#if DEBUG
-            // Shadow baseline for this space (cache snapshot).
-            let cachePipelineMessages = self.messages
-            let cachePipelineSpaceId = space.id
-            Task.detached(priority: .utility) { [feedPipeline] in
-                await feedPipeline.ingest(spaceId: cachePipelineSpaceId, messages: cachePipelineMessages, source: "cache")
-            }
-#endif
         }
 
         do {
@@ -1176,7 +1190,8 @@ class ChatViewModel: NSObject,ObservableObject {
             // Follow the server cursor, since the disk snapshot can contain gaps.
             if readyFeedID != space.id, let mark = loadLastReadTimestamp(for: space.id) {
                 var visited = Set<String>()
-                while !page.messages.contains(where: { !$0.isThreadReply && $0.timestamp <= mark }),
+                while fetchedMessages.count < FeedWindow.limit,
+                      !page.messages.contains(where: { !$0.isThreadReply && $0.timestamp <= mark }),
                       let token = page.nextPageToken, !token.isEmpty, visited.insert(token).inserted {
                     guard selectedSpace?.id == space.id, messageLoadGeneration[space.id] == generation,
                           !Task.isCancelled else { return }
@@ -1194,13 +1209,7 @@ class ChatViewModel: NSObject,ObservableObject {
                   selectedSpace?.id == space.id else {
                 return
             }
-            if readyFeedID != space.id || self.messages.isEmpty {
-                messagesPageToken = page.nextPageToken
-            }
-            let nextHasMore = messagesPageToken != nil
-            if hasMoreMessages != nextHasMore {
-                hasMoreMessages = nextHasMore
-            }
+            let initialPage = readyFeedID != space.id || !isSameSpaceFeed
             PerfBeacon.end("Lenta", phase: "fetch", detail: "count=\(fetchedMessages.count)")
             if accessToken != service.currentAccessToken {
                 accessToken = service.currentAccessToken
@@ -1268,8 +1277,18 @@ class ChatViewModel: NSObject,ObservableObject {
                 resetThreadState()
             }
 
-            let merged = mergeFetchedMessages(messagesWithNames, into: self.messages)
+            // Never join disconnected pages after a long absence. The older
+            // block remains reachable from the history button.
+            let fetchedIDs = Set(messagesWithNames.map(\.id))
+            let overlaps = self.messages.contains { fetchedIDs.contains($0.id) }
+            let keepOlder = page.nextPageToken != nil && overlaps
+            let combined = mergeFetchedMessages(messagesWithNames, into: keepOlder ? self.messages : [])
+            if combined.count > FeedWindow.limit || initialPage || !keepOlder {
+                hasMoreMessages = combined.count > FeedWindow.limit || page.nextPageToken != nil
+            }
+            let merged = FeedWindow.latest(combined)
             let mergedChanged = self.messages != merged
+            FeedDiagnostics.shared.source(initialPage ? "open" : "poll", changed: mergedChanged, count: merged.count)
             PerfBeacon.start("Lenta", phase: "assign")
             if mergedChanged {
                 self.messages = merged
@@ -1277,14 +1296,6 @@ class ChatViewModel: NSObject,ObservableObject {
             }
             messagesSpaceId = space.id
 
-#if DEBUG
-            // Shadow Step 3 pipeline: diff + immutable rows in background only.
-            let pipelineMessages = merged
-            let pipelineSpaceId = space.id
-            Task.detached(priority: .utility) { [feedPipeline] in
-                await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadMessages")
-            }
-#endif
             PerfBeacon.end("Lenta", phase: "assign", detail: "changed=\(mergedChanged)")
 #if DEBUG
             if ReactionDiagnosticsLogger.shared.isEnabled {
@@ -1390,65 +1401,69 @@ class ChatViewModel: NSObject,ObservableObject {
             .map(messageWithCurrentReactions)
     }
 
-    /// Loads one more page of older messages and appends it to the feed.
-    /// Uses the page cursor captured when the current space was first loaded.
+    /// Start at the actual visible edge, even after polling has displaced older rows.
     func loadPreviousMessages() async {
-        guard let service = chatService,
-              let space = selectedSpace,
-              !isLoadingPreviousMessages,
-              hasMoreMessages,
-              let pageToken = messagesPageToken, !pageToken.isEmpty else {
-            return
-        }
+        guard let service = chatService, let space = selectedSpace,
+              messagesSpaceId == space.id, readyFeedID == space.id,
+              !isLoadingPreviousMessages, hasMoreMessages,
+              let edge = messages.last else { return }
         isLoadingPreviousMessages = true
         defer { isLoadingPreviousMessages = false }
-
+        let generation = (messageLoadGeneration[space.id] ?? 0) + 1
+        messageLoadGeneration[space.id] = generation
+        isLoading = false
+        eventTask?.cancel()
+        eventTask = nil
+        func valid() -> Bool {
+            !Task.isCancelled && selectedSpace?.id == space.id && messagesSpaceId == space.id
+                && messageLoadGeneration[space.id] == generation
+        }
         do {
-            let page = try await service.fetchMessages(spaceId: space.id, pageToken: pageToken)
-            guard selectedSpace?.id == space.id, messagesSpaceId == space.id else { return }
-            MessageHistoryStore.shared.upsertMessages(page.history)
-            let existingIds = Set(messages.map(\.id))
-            var older = page.messages.filter { !existingIds.contains($0.id) }
-            guard !older.isEmpty else {
-                hasMoreMessages = false
-                return
-            }
-            
-            let senderIds = Set(older.compactMap { $0.senderId }.filter { !$0.isEmpty })
-            await nameResolver.resolve(userIds: senderIds)
-            for var msg in older {
-                if let senderId = msg.senderId, !msg.isFromMe {
-                    msg.authorName = nameResolver.displayName(for: senderId)
-                } else {
-                    msg.authorName = currentUserDisplayName
+            // JSON snapshots historically rounded timestamps down to whole seconds.
+            // Include the boundary second and skip already displayed IDs.
+            let before = edge.timestamp.addingTimeInterval(1)
+            let ids = Set(messages.map(\.id))
+            var token: String?
+            var visited = Set<String>()
+            var older: [Message] = []
+            var passedEdge = false
+            repeat {
+                let page = try await service.fetchMessages(spaceId: space.id, pageToken: token, before: before)
+                guard valid() else { return }
+                MessageHistoryStore.shared.upsertMessages(page.history)
+                for row in page.messages {
+                    // An ID match also works with several posts in one second.
+                    if row.id == edge.id || row.timestamp < edge.timestamp { passedEdge = true }
+                    if passedEdge && !ids.contains(row.id) { older.append(row) }
                 }
-                if let cached = reactionCache[msg.id] {
-                    msg.reactions = cached
+                token = page.nextPageToken.flatMap { $0.isEmpty ? nil : $0 }
+                if let token, !visited.insert(token).inserted { throw URLError(.badServerResponse) }
+            } while older.isEmpty && token != nil
+            guard !older.isEmpty else { hasMoreMessages = false; return }
+            await nameResolver.resolve(userIds: Set(older.compactMap(\.senderId)))
+            guard valid() else { return }
+            for i in older.indices {
+                if let sender = older[i].senderId, !older[i].isFromMe {
+                    older[i].authorName = nameResolver.displayName(for: sender)
+                } else if older[i].isFromMe {
+                    older[i].authorName = currentUserDisplayName
                 }
             }
-            
-            // A poll may have merged some of these messages while names were
-            // resolving, so de-duplicate against the current feed again.
-            guard selectedSpace?.id == space.id, messagesSpaceId == space.id else { return }
-            var seen = Set(messages.map(\.id))
-            let unique = older
-                .filter { seen.insert($0.id).inserted }
-                .map(messageWithCurrentReactions)
-            messages.append(contentsOf: unique)
+            let window = FeedWindow.previous(messages, page: older.map(messageWithCurrentReactions))
+            if window.displaced {
+                browsingHistory = true
+                let names = Set(window.rows.compactMap(\.threadName))
+                threadReplies = threadReplies.filter { names.contains($0.key) }
+                expandedThreadNames.formIntersection(names)
+            }
+            FeedDiagnostics.shared.source("history", count: window.added)
+            messages = window.rows
             invalidateThreadInfo()
-            messagesPageToken = page.nextPageToken
-            hasMoreMessages = page.nextPageToken != nil
+            hasMoreMessages = token != nil
 
-#if DEBUG
-            let pipelineMessages = messages
-            let pipelineSpaceId = space.id
-            Task.detached(priority: .utility) { [feedPipeline] in
-                await feedPipeline.ingest(spaceId: pipelineSpaceId, messages: pipelineMessages, source: "loadPrevious")
-            }
-#endif
 
             await ArchiveStore.shared.merge(spaceId: space.id, spaceName: space.name, messages: messages)
-            PerfBeacon.mark("Lenta", phase: "loadPrevious", detail: "added=\(unique.count), total=\(messages.count)")
+            PerfBeacon.mark("Lenta", phase: "loadPrevious", detail: "added=\(window.added), total=\(messages.count)")
         } catch {
             guard !isCancellation(error) else { return }
             print("❌ Failed to load previous messages: \(error)")
@@ -2081,7 +2096,7 @@ class ChatViewModel: NSObject,ObservableObject {
             await loadMessages(for: space)
             if let threadTarget {
                 // The reply only becomes visible once its thread is expanded:
-                // `conversationMessages` hides replies whose root is loaded.
+                // `FeedPipeline` hides replies whose root is loaded.
                 // A target addressed by `threadKey` does not carry the final
                 // thread name, so reconstruct it from the space and the key —
                 // that is the name Google Chat derives for a new thread.
@@ -2814,6 +2829,7 @@ class ChatViewModel: NSObject,ObservableObject {
             return
         }
 
+        let changedReactions = reactionCache[messageId] != normalized
         reactionCache[messageId] = normalized
 
         var updatedMessage: Message?
@@ -2835,18 +2851,10 @@ class ChatViewModel: NSObject,ObservableObject {
             foundInThreads += 1
         }
         if foundInFeed || foundInThreads > 0 {
+            if changedReactions { FeedDiagnostics.shared.source("reaction", row: messageId, count: normalized.count) }
             invalidateThreadInfo()
         }
 
-#if DEBUG
-        // Shadow pipeline: reaction changes must be reflected in diff.
-        if foundInFeed, let spaceId = selectedSpace?.id ?? messagesSpaceId {
-            let pipelineMessages = messages
-            Task.detached(priority: .utility) { [feedPipeline] in
-                await feedPipeline.ingest(spaceId: spaceId, messages: pipelineMessages, source: "reaction")
-            }
-        }
-#endif
 
         let overwriteWithEmpty = !wasEmpty && normalized.isEmpty
         ReactionDiagnosticsLogger.shared.log(
@@ -3128,74 +3136,26 @@ class ChatViewModel: NSObject,ObservableObject {
     /// Thread names whose replies are currently shown under their root.
     @Published private(set) var expandedThreadNames: Set<String> = []
     /// Replies fetched on demand, keyed by thread name and ordered oldest first.
-    @Published private(set) var threadReplies: [String: [Message]] = [:]
+    @Published private(set) var threadReplies: [String: [Message]] = [:] {
+        didSet {
+            feedPipeline.invalidate()
+            invalidateThreadInfo()
+        }
+    }
     /// Thread names with a request in flight.
     @Published private(set) var loadingThreadNames: Set<String> = []
-
-    /// The top-level conversation, newest first. Replies are removed only when
-    /// their root is also loaded, because then they are rendered nested under it.
-    /// A reply whose root is older than the loaded window stays as a top-level
-    /// row: hiding it would make a loaded message disappear entirely.
-    var conversationMessages: [Message] {
-        let loadedRootThreads = Set(messages.filter { !$0.isThreadReply }.compactMap { $0.threadName })
-        return messages.filter { message in
-            guard message.isThreadReply, let name = message.threadName else { return true }
-            return !loadedRootThreads.contains(name)
-        }
-    }
-
-    /// Rebuilds the thread → replies index once per `threadInfoRevision`.
-    ///
-    /// Previously every feed row called `replies(inThreadNamed:)`, which
-    /// filtered the whole `messages` array, deduplicated it and sorted the
-    /// result. With ~280 rows on screen and a ~280-message feed that made a
-    /// single layout pass do ~80 000 comparisons plus allocations, so every
-    /// 5-second poll stalled the main thread. The same work is now done once
-    /// per feed/thread change and then served from this index.
-    private func ensureThreadRepliesIndex() {
-        guard cachedThreadInfoRevision != threadInfoRevision else { return }
-        cachedThreadInfoRevision = threadInfoRevision
-        unreadRepliesByThread.removeAll()
-
-        var grouped: [String: [Message]] = [:]
-        for message in messages where message.isThreadReply {
-            guard let name = message.threadName, !name.isEmpty else { continue }
-            grouped[name, default: []].append(message)
-        }
-        for (name, fetched) in threadReplies where !fetched.isEmpty {
-            grouped[name, default: []].append(contentsOf: fetched)
-        }
-
-        var index: [String: [Message]] = [:]
-        index.reserveCapacity(grouped.count)
-        for (name, merged) in grouped {
-            var seen = Set<String>()
-            index[name] = merged
-                .filter { seen.insert($0.id).inserted }
-                .sorted { $0.timestamp < $1.timestamp }
-        }
-        threadRepliesByThread = index
-    }
-
-    /// Replies of one thread, oldest first, served from the shared index.
-    private func repliesFromIndex(named name: String?) -> [Message] {
-        guard let name, !name.isEmpty else { return [] }
-        ensureThreadRepliesIndex()
-        return threadRepliesByThread[name] ?? []
-    }
 
     /// Counts unread replies of one thread for a space. The result is cached
     /// until the feed, thread state or read marks change, so a row does not hit
     /// UserDefaults on every layout pass.
     private func unreadCount(forThread name: String, spaceId: String) -> Int {
-        ensureThreadRepliesIndex()
         let key = ThreadUnreadKey(spaceId: spaceId, threadName: name)
         if let cached = unreadRepliesByThread[key] { return cached }
 
         var count = 0
         if let lastRead = threadLastReadTimestamp(spaceId: spaceId, threadName: name) {
-            for reply in (threadRepliesByThread[name] ?? [])
-            where !reply.isFromMe && reply.timestamp > lastRead {
+            for row in feed.replies[name] ?? []
+            where !row.message.isFromMe && row.message.timestamp > lastRead {
                 count += 1
             }
         }
@@ -3203,15 +3163,10 @@ class ChatViewModel: NSObject,ObservableObject {
         return count
     }
 
-    /// Replies of one thread, oldest first, merged from the main feed (they
-    /// arrive there through ordinary polling) and from an explicit thread fetch.
-    func replies(inThreadNamed name: String) -> [Message] {
-        repliesFromIndex(named: name)
-    }
-
     /// Number of replies already known for a thread; drives the "N replies" row.
     func replyCount(inThreadNamed name: String?) -> Int {
-        repliesFromIndex(named: name).count
+        guard let name else { return 0 }
+        return feed.replies[name]?.count ?? 0
     }
 
     /// Whether the thread behind a message is currently expanded.

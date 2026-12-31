@@ -104,27 +104,26 @@ enum ArchiveExporter {
         if let stored = await ArchiveStore.shared.mediaStoredName(attachmentId: id) {
             let dest = attachmentsDir.appendingPathComponent(stored)
             if !FileManager.default.fileExists(atPath: dest.path),
-               let data = ArchiveStore.shared.mediaData(storedName: stored) {
-                try? data.write(to: dest, options: [.atomic])
+               let file = ArchiveStore.shared.mediaFile(storedName: stored) {
+                try? FileManager.default.copyItem(at: file, to: dest)
             }
             return stored
         }
 
-        guard fetchMissing, let url = attachment.url ?? attachment.thumbnailURL else {
+        guard fetchMissing else {
             return nil
         }
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard !data.isEmpty else { return nil }
+            let file = try await AttachmentStore.shared.file(attachment, token: "")
             let stored = await ArchiveStore.shared.storeMedia(
-                data: data,
+                file: file,
                 attachmentId: id,
                 mimeType: attachment.mimeType,
                 originalName: attachment.name
             )
             if let stored {
                 let dest = attachmentsDir.appendingPathComponent(stored)
-                try? data.write(to: dest, options: [.atomic])
+                try? FileManager.default.copyItem(at: file, to: dest)
             }
             return stored
         } catch {

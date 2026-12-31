@@ -1,343 +1,256 @@
 import Foundation
+import CoreGraphics
 
-/// Shadow feed-diff pipeline (Step 3).
-///
-/// Runs in parallel with the current feed path: it ingests message batches,
-/// compares them with the previous snapshot, computes a diff, rebuilds a flat
-/// array of immutable rows with stable IDs (messageId), and logs a DEBUG
-/// summary. It never mutates the live UI state.
-struct FeedRow: Identifiable, Equatable {
-    enum GroupPosition: String, Equatable {
-        case alone
-        case start
-        case middle
-        case end
+/// Stable ID preserves SwiftUI state. Identity preserves unchanged bubble bodies.
+final class FeedRow: Identifiable, Sendable {
+    let message: Message
+    let quote: Message?
+    var id: String { message.id }
+
+    init(_ message: Message, quote: Message?) {
+        self.message = message
+        self.quote = quote
     }
-
-    /// Stable row identity = messageId (never content/index).
-    let id: String
-    let messageId: String
-    let threadName: String?
-    let isThreadReply: Bool
-    let isFromMe: Bool
-    let senderKey: String
-    let timestamp: Date
-    let text: String
-    let lastUpdateTime: String?
-    let reactionsDigest: String
-    let attachmentCount: Int
-    let groupPosition: GroupPosition
 }
 
-struct FeedDiff: Equatable {
-    let hasChanges: Bool
-    let inserted: [String]
-    let updated: [String]
-    let removed: [String]
-    let textEdited: [String]
-    let reactionsChanged: [String]
-    let groupingChanged: [String]
-    let rowCount: Int
-
-    static let empty = FeedDiff(
-        hasChanges: false,
-        inserted: [],
-        updated: [],
-        removed: [],
-        textEdited: [],
-        reactionsChanged: [],
-        groupingChanged: [],
-        rowCount: 0
-    )
+struct FeedDiff {
+    var inserted: [String] = []
+    var updated: [String] = []
+    var removed: [String] = []
+    var orderChanged = false
 }
 
 struct FeedSnapshot {
-    let spaceId: String
-    let messagesById: [String: Message]
-    let order: [String] // display order (oldest-first), stable ids
-    let rows: [FeedRow]
-    let fingerprint: Int
+    var geometry = FeedGeometry()
+    var rows: [FeedRow] = [] // oldest first
+    var replies: [String: [FeedRow]] = [:]
+    var byID: [String: FeedRow] = [:]
+    var orderRevision: UInt64 = 0
 }
 
-actor FeedPipeline {
-    private var snapshotsBySpace: [String: FeedSnapshot] = [:]
+/// Main-actor owned. Batch multiple writes (such as author resolution) until
+/// the next read, keeping the snapshot synchronous with the reading boundary.
+final class FeedPipeline {
+    private var dirty = true
+    private var spaceID: String?
+    private var snapshot = FeedSnapshot()
+    private(set) var diff = FeedDiff()
 
-    func ingest(spaceId: String, messages: [Message], source: String) {
-        let previous = snapshotsBySpace[spaceId]
-        let snapshot = Self.buildSnapshot(spaceId: spaceId, messages: messages)
+    func invalidate() { dirty = true }
 
-        if let previous, previous.fingerprint == snapshot.fingerprint, previous.order == snapshot.order {
-            #if DEBUG
-            Self.log(spaceId: spaceId, source: source, diff: FeedDiff(
-                hasChanges: false,
-                inserted: [],
-                updated: [],
-                removed: [],
-                textEdited: [],
-                reactionsChanged: [],
-                groupingChanged: [],
-                rowCount: snapshot.rows.count
-            ))
-            #endif
-            // No structural/content change; keep existing snapshot to avoid extra rebuild work.
-            return
+    func ingest(space: String?, messages: [Message], fetched: [String: [Message]]) -> FeedSnapshot {
+        guard dirty || space != spaceID else { return snapshot }
+        let previous = spaceID == space ? snapshot : FeedSnapshot()
+        var next = FeedSnapshot(geometry: previous.geometry)
+        var changes = FeedDiff()
+        var sources = [String: Message]()
+        var roots = Set<String>()
+        var main = [Message]()
+        for message in messages where sources[message.id] == nil {
+            sources[message.id] = message
+            main.append(message)
+            if !message.isThreadReply, let name = message.threadName, !name.isEmpty {
+                roots.insert(name)
+            }
         }
-
-        let diff = Self.diff(previous: previous, next: snapshot)
-        if !diff.hasChanges, let previous {
-            // Fingerprint/order guard missed nothing meaningful; keep previous.
-            snapshotsBySpace[spaceId] = previous
-            #if DEBUG
-            Self.log(spaceId: spaceId, source: source, diff: diff)
-            #endif
-            return
+        // Prefer the main feed over older copies from explicit thread requests.
+        for replies in fetched.values {
+            for reply in replies where sources[reply.id] == nil { sources[reply.id] = reply }
         }
-
-        snapshotsBySpace[spaceId] = snapshot
+        func row(_ message: Message) -> FeedRow {
+            let quote = message.quotedMessage.flatMap { sources[$0.messageId] }
+            if let old = previous.byID[message.id] {
+                if old.message == message && old.quote?.text == quote?.text &&
+                    old.quote?.authorName == quote?.authorName { return old }
+                changes.updated.append(message.id)
+            } else {
+                changes.inserted.append(message.id)
+            }
+            return FeedRow(message, quote: quote)
+        }
+        for message in main.reversed() {
+            let item = row(message)
+            next.byID[item.id] = item
+            if message.isThreadReply, let name = message.threadName, !name.isEmpty {
+                next.replies[name, default: []].append(item)
+                if roots.contains(name) { continue }
+            }
+            next.rows.append(item)
+        }
+        for (name, replies) in fetched {
+            for reply in replies where next.byID[reply.id] == nil {
+                let item = row(reply)
+                next.byID[item.id] = item
+                next.replies[name, default: []].append(item)
+            }
+        }
+        for name in Array(next.replies.keys) {
+            next.replies[name]?.sort { $0.message.timestamp < $1.message.timestamp }
+        }
+        changes.removed = previous.byID.keys.filter { next.byID[$0] == nil }
+        changes.orderChanged = spaceID != space || !previous.rows.elementsEqual(next.rows, by: { $0.id == $1.id })
+        next.orderRevision = snapshot.orderRevision &+ (changes.orderChanged ? 1 : 0)
+        if changes.orderChanged || !changes.inserted.isEmpty || !changes.removed.isEmpty {
+            next.geometry.reconcile(order: next.rows.map(\.id), ids: Set(next.byID.keys))
+        }
+        diff = changes
+        spaceID = space
+        snapshot = next
+        dirty = false
         #if DEBUG
-        Self.log(spaceId: spaceId, source: source, diff: diff)
+        if ReactionDiagnosticsLogger.shared.isEnabled {
+            ReactionDiagnosticsLogger.shared.log(stage: "feed_pipeline", messageId: nil,
+                spaceId: space, createdTime: nil, loadedVia: "live", fields: [
+                    "inserted": changes.inserted.count, "updated": changes.updated.count,
+                    "removed": changes.removed.count, "rowCount": next.rows.count,
+                    "orderChanged": changes.orderChanged
+                ])
+        }
         #endif
+        return snapshot
+    }
+}
+
+/// Per-space layout, independent of the lifetime of LazyVStack children.
+/// A root's height already includes its expanded replies. Never add them twice.
+final class FeedGeometry {
+    enum Correction: Equatable {
+        case none
+        case bottom
+        case shift(CGFloat)
+        case reveal(String)
     }
 
-    func reset(spaceId: String? = nil) {
-        if let spaceId {
-            snapshotsBySpace.removeValue(forKey: spaceId)
-        } else {
-            snapshotsBySpace.removeAll()
-        }
+    private struct Anchor {
+        let id: String
+        let offset: CGFloat
     }
 
-    // MARK: - Build
+    static let spacing: CGFloat = 8
+    private var order: [String] = []
+    private var roots = Set<String>()
+    private var ids = Set<String>()
+    private(set) var heights: [String: CGFloat] = [:]
+    private var previous: [String: CGRect] = [:]
+    private var content = CGRect.zero
+    private var viewport = CGRect.zero
+    private var candidates: [Anchor] = []
+    private var pending: Anchor?
+    private var sought = false
+    private var reordered = false
+    private var following = false
+    private(set) var pinned = false
+    var anchorID: String? { pending?.id ?? candidates.first?.id }
 
-    static func buildSnapshot(spaceId: String, messages: [Message]) -> FeedSnapshot {
-        // Mirror visible conversation rows: replies hidden when their root is loaded.
-        let loadedRootThreads = Set(messages.filter { !$0.isThreadReply }.compactMap { $0.threadName })
-        let visible = messages.filter { message in
-            guard message.isThreadReply, let name = message.threadName else { return true }
-            return !loadedRootThreads.contains(name)
-        }
-
-        // messages are newest-first; feed renders oldest-first.
-        let display = Array(visible.reversed())
-        let order = display.map(\.id)
-        var messagesById: [String: Message] = [:]
-        messagesById.reserveCapacity(display.count)
-        for message in display {
-            messagesById[message.id] = message
-        }
-
-        let rows = buildRows(from: display)
-        let fingerprint = makeFingerprint(messages: display, rows: rows)
-        return FeedSnapshot(
-            spaceId: spaceId,
-            messagesById: messagesById,
-            order: order,
-            rows: rows,
-            fingerprint: fingerprint
-        )
+    func reconcile(order: [String], ids: Set<String>) {
+        reordered = reordered || order != self.order
+        self.order = order
+        roots = Set(order)
+        self.ids = ids
+        heights = heights.filter { ids.contains($0.key) }
     }
 
-    private static func buildRows(from displayMessages: [Message]) -> [FeedRow] {
-        var rows: [FeedRow] = []
-        rows.reserveCapacity(displayMessages.count)
+    /// Use a measured neighbour to reconstruct the missing row's coordinate.
+    /// If part of the interval has never been measured, seek by ID instead
+    /// of inventing heights for images or expanded threads.
+    private func reconstructedY(for id: String, frames: [String: CGRect]) -> CGFloat? {
+        guard let index = order.firstIndex(of: id) else { return nil }
+        var distance: CGFloat = 0
+        for key in order[..<index].reversed() {
+            guard let h = heights[key] else { break }
+            distance += h + Self.spacing
+            if let frame = frames[key] { return frame.minY + distance }
+        }
+        distance = 0
+        for key in order[index...] {
+            if let frame = frames[key] { return frame.minY - distance }
+            guard let h = heights[key] else { break }
+            distance += h + Self.spacing
+        }
+        return nil
+    }
 
-        for (index, message) in displayMessages.enumerated() {
-            let previous = index > 0 ? displayMessages[index - 1] : nil
-            let next = index + 1 < displayMessages.count ? displayMessages[index + 1] : nil
-            let sameAsPrevious = previous.map { isSameGroup($0, message) } ?? false
-            let sameAsNext = next.map { isSameGroup(message, $0) } ?? false
+    func releaseAnchor() {
+        pending = nil
+        sought = false
+        candidates = []
+        following = false
+        pinned = false
+        previous = [:]
+        content = .zero
+    }
 
-            let position: FeedRow.GroupPosition
-            switch (sameAsPrevious, sameAsNext) {
-            case (false, false): position = .alone
-            case (false, true): position = .start
-            case (true, true): position = .middle
-            case (true, false): position = .end
+    func update(frames: [String: CGRect], viewport vp: CGRect, content rect: CGRect,
+                scrolling: Bool, slack: CGFloat) -> Correction {
+        guard vp.height > 1, rect.height > 0, !frames.isEmpty else { return .none }
+        let resized = abs(vp.width - viewport.width) > 0.5
+        if resized { heights.removeAll(keepingCapacity: true) }
+        var changed = reordered || resized || abs(content.height - rect.height) > 0.5
+            || abs(viewport.height - vp.height) > 0.5
+        for (id, frame) in frames where ids.contains(id) && frame.height > 0 {
+            if let old = previous[id],
+               abs(old.height - frame.height) > 0.5 ||
+               abs((frame.minY - rect.minY) - (old.minY - content.minY)) > 0.5 {
+                changed = true
             }
-
-            rows.append(
-                FeedRow(
-                    id: message.id,
-                    messageId: message.id,
-                    threadName: message.threadName,
-                    isThreadReply: message.isThreadReply,
-                    isFromMe: message.isFromMe,
-                    senderKey: senderKey(for: message),
-                    timestamp: message.timestamp,
-                    text: message.text,
-                    lastUpdateTime: message.lastUpdateTime,
-                    reactionsDigest: reactionsDigest(for: message.reactions),
-                    attachmentCount: message.attachments.count + message.attachedGifs.count + (message.forwardedMessage?.attachments.count ?? 0),
-                    groupPosition: position
-                )
-            )
+            heights[id] = frame.height
         }
-        return rows
-    }
+        let wasPinned = pinned
+        let initial = content == .zero
+        let structureChanged = reordered
+        reordered = false
+        content = rect
+        viewport = vp
+        previous = frames
+        let distance = rect.maxY - vp.maxY
+        pinned = distance <= slack
 
-    private static func isSameGroup(_ lhs: Message, _ rhs: Message) -> Bool {
-        guard senderKey(for: lhs) == senderKey(for: rhs) else { return false }
-        guard lhs.isFromMe == rhs.isFromMe else { return false }
-        guard (lhs.threadName ?? "") == (rhs.threadName ?? "") else { return false }
-        guard lhs.isThreadReply == rhs.isThreadReply else { return false }
-        let gap = abs(lhs.timestamp.timeIntervalSince(rhs.timestamp))
-        return gap <= 300
-    }
-
-    private static func senderKey(for message: Message) -> String {
-        if let senderId = message.senderId, !senderId.isEmpty {
-            return senderId
-        }
-        if message.isFromMe { return "me" }
-        let name = message.authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? "unknown" : name
-    }
-
-    private static func reactionsDigest(for reactions: [MessageReaction]) -> String {
-        guard !reactions.isEmpty else { return "" }
-        return reactions.map { reaction in
-            let users = reaction.userIds.joined(separator: ",")
-            let mine = reaction.isMine ? "1" : "0"
-            let mineName = reaction.myReactionName ?? ""
-            return "\(reaction.emoji)|\(reaction.count)|\(mine)|\(mineName)|\(users)"
-        }.joined(separator: ";")
-    }
-
-    private static func makeFingerprint(messages: [Message], rows: [FeedRow]) -> Int {
-        var hasher = Hasher()
-        hasher.combine(messages.count)
-        for message in messages {
-            hasher.combine(message.id)
-            hasher.combine(message.text)
-            hasher.combine(message.lastUpdateTime ?? "")
-            hasher.combine(message.authorName)
-            hasher.combine(message.isThreadReply)
-            hasher.combine(message.threadName ?? "")
-            hasher.combine(message.isFromMe)
-            hasher.combine(message.mentionsMe)
-            hasher.combine(message.timestamp.timeIntervalSinceReferenceDate.bitPattern)
-            hasher.combine(reactionsDigest(for: message.reactions))
-            hasher.combine(message.attachments.count)
-            hasher.combine(message.attachedGifs.count)
-        }
-        for row in rows {
-            hasher.combine(row.id)
-            hasher.combine(row.groupPosition.rawValue)
-        }
-        return hasher.finalize()
-    }
-
-    // MARK: - Diff
-
-    static func diff(previous: FeedSnapshot?, next: FeedSnapshot) -> FeedDiff {
-        guard let previous else {
-            return FeedDiff(
-                hasChanges: !next.rows.isEmpty,
-                inserted: next.order,
-                updated: [],
-                removed: [],
-                textEdited: [],
-                reactionsChanged: [],
-                groupingChanged: [],
-                rowCount: next.rows.count
-            )
-        }
-
-        let previousIDs = Set(previous.order)
-        let nextIDs = Set(next.order)
-
-        let inserted = next.order.filter { !previousIDs.contains($0) }
-        let removed = previous.order.filter { !nextIDs.contains($0) }
-
-        var updated: [String] = []
-        var textEdited: [String] = []
-        var reactionsChanged: [String] = []
-        var groupingChanged: [String] = []
-
-        let previousRowsById = Dictionary(uniqueKeysWithValues: previous.rows.map { ($0.id, $0) })
-        let nextRowsById = Dictionary(uniqueKeysWithValues: next.rows.map { ($0.id, $0) })
-
-        for id in next.order where previousIDs.contains(id) {
-            guard let oldRow = previousRowsById[id], let newRow = nextRowsById[id] else { continue }
-            if oldRow != newRow {
-                updated.append(id)
-            }
-            if oldRow.groupPosition != newRow.groupPosition {
-                groupingChanged.append(id)
-            }
-
-            let oldMessage = previous.messagesById[id]
-            let newMessage = next.messagesById[id]
-            if let oldMessage, let newMessage {
-                if oldMessage.text != newMessage.text || oldMessage.lastUpdateTime != newMessage.lastUpdateTime {
-                    textEdited.append(id)
+        if scrolling || initial {
+            pending = nil
+            following = false
+        } else if (changed && wasPinned) || following {
+            pending = nil
+            pinned = true
+            following = distance > 0.5
+            if following { return .bottom }
+        } else if changed || pending != nil {
+            // Use the actual residual on screen, not a sum of height changes.
+            // SwiftUI may already have compensated some or all of the drift.
+            let saved = pending.flatMap { ids.contains($0.id) ? $0 : nil }
+            let target = saved ?? candidates.first { ids.contains($0.id) && frames[$0.id] != nil }
+            if let target, let frame = frames[target.id] {
+                let delta = frame.minY - vp.minY - target.offset
+                let bounded = min(max(0, distance), max(min(0, rect.minY - vp.minY), delta))
+                if abs(bounded) > 0.5 {
+                    pending = target
+                    pinned = false
+                    return .shift(bounded)
                 }
-                if reactionsDigest(for: oldMessage.reactions) != reactionsDigest(for: newMessage.reactions) {
-                    reactionsChanged.append(id)
+            } else if (structureChanged || saved != nil),
+                      let lost = candidates.first(where: { roots.contains($0.id) }) {
+                // A large prepend can push the old anchor out of the lazy stack.
+                pending = lost
+                pinned = false
+                if !sought, let y = reconstructedY(for: lost.id, frames: frames) {
+                    let delta = y - vp.minY - lost.offset
+                    if abs(delta) > 0.5 && delta <= distance && delta >= rect.minY - vp.minY {
+                        sought = true
+                        return .shift(delta)
+                    }
                 }
+                return .reveal(lost.id)
             }
+            pending = nil
         }
 
-        // A neighbor can change grouping when an adjacent row is inserted/removed,
-        // even if the message itself did not change.
-        let affectedBoundaryIds = Set(inserted + removed)
-        if !affectedBoundaryIds.isEmpty {
-            let changedGroupingSet = Set(groupingChanged)
-            for (index, id) in next.order.enumerated() {
-                if changedGroupingSet.contains(id) { continue }
-                guard let oldRow = previousRowsById[id], let newRow = nextRowsById[id] else { continue }
-                guard oldRow.groupPosition != newRow.groupPosition else { continue }
-                let prevNeighbor = index > 0 ? next.order[index - 1] : nil
-                let nextNeighbor = index + 1 < next.order.count ? next.order[index + 1] : nil
-                if let prevNeighbor, affectedBoundaryIds.contains(prevNeighbor) {
-                    groupingChanged.append(id)
-                } else if let nextNeighbor, affectedBoundaryIds.contains(nextNeighbor) {
-                    groupingChanged.append(id)
-                } else {
-                    groupingChanged.append(id)
-                }
+        sought = false
+        let visible = frames.filter { ids.contains($0.key) && $0.value.maxY > vp.minY + 1 && $0.value.minY < vp.maxY - 1 }
+        candidates = visible.map { Anchor(id: $0.key, offset: $0.value.minY - vp.minY) }
+            .sorted { a, b in
+                // A tall root can surround several visible nested replies.
+                if a.offset <= 0 && b.offset <= 0 { return a.offset > b.offset }
+                return a.offset < b.offset
             }
-        }
-
-        let hasChanges = !inserted.isEmpty || !updated.isEmpty || !removed.isEmpty || !groupingChanged.isEmpty
-        return FeedDiff(
-            hasChanges: hasChanges,
-            inserted: inserted,
-            updated: updated,
-            removed: removed,
-            textEdited: textEdited,
-            reactionsChanged: reactionsChanged,
-            groupingChanged: groupingChanged,
-            rowCount: next.rows.count
-        )
+        return .none
     }
-
-    // MARK: - Logging
-
-    #if DEBUG
-    private static func log(spaceId: String, source: String, diff: FeedDiff) {
-        guard ReactionDiagnosticsLogger.shared.isEnabled else { return }
-        ReactionDiagnosticsLogger.shared.log(
-            stage: "feed_pipeline",
-            messageId: nil,
-            spaceId: spaceId,
-            createdTime: nil,
-            loadedVia: source,
-            fields: [
-                "event": "diff",
-                "hasChanges": diff.hasChanges,
-                "inserted": diff.inserted.count,
-                "updated": diff.updated.count,
-                "removed": diff.removed.count,
-                "textEdited": diff.textEdited.count,
-                "reactionsChanged": diff.reactionsChanged.count,
-                "groupingChanged": diff.groupingChanged.count,
-                "rowCount": diff.rowCount,
-                "insertedIds": diff.inserted.suffix(6).map { String($0.suffix(6)) },
-                "updatedIds": diff.updated.suffix(6).map { String($0.suffix(6)) },
-                "removedIds": diff.removed.suffix(6).map { String($0.suffix(6)) }
-            ]
-        )
-    }
-    #endif
 }

@@ -25,6 +25,7 @@ final class FeedScrollBridge: ObservableObject {
     fileprivate weak var clipView: NSClipView?
     nonisolated(unsafe) fileprivate var programmaticUntil: Date?
 
+    var currentOffset: CGFloat? { clipView?.bounds.origin.y }
     var isAttached: Bool { scrollView != nil && clipView != nil }
 
     var isUserOrInertialScrolling: Bool {
@@ -97,6 +98,7 @@ final class FeedScrollBridge: ObservableObject {
     }
 
     fileprivate func updateState(_ state: FeedScrollState) {
+        FeedDiagnostics.shared.motion(state.phase.rawValue)
         guard self.state != state else { return }
         self.state = state
     }
@@ -125,7 +127,7 @@ struct FeedScrollObserver: NSViewRepresentable {
         private weak var observedClipView: NSClipView?
         private var observers: [NSObjectProtocol] = []
         private var isLiveScrolling = false
-        private var isProgrammatic = false
+        private var settlingGesture = false
         private var lastBoundsChangeAt: Date?
         private var settleWork: DispatchWorkItem?
         private var lastEmitted: FeedScrollState?
@@ -166,7 +168,7 @@ struct FeedScrollObserver: NSViewRepresentable {
 
             observers.append(center.addObserver(forName: NSScrollView.willStartLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
                 self?.isLiveScrolling = true
-                self?.isProgrammatic = false
+                self?.settlingGesture = true
                 self?.emit()
             })
             observers.append(center.addObserver(forName: NSScrollView.didEndLiveScrollNotification, object: scrollView, queue: .main) { [weak self] _ in
@@ -193,7 +195,7 @@ struct FeedScrollObserver: NSViewRepresentable {
                 guard let self else { return }
                 let quietFor = Date().timeIntervalSince(self.lastBoundsChangeAt ?? .distantPast)
                 if !self.isLiveScrolling && quietFor >= 0.18 {
-                    self.isProgrammatic = false
+                    self.settlingGesture = false
                     self.emit()
                 }
             }
@@ -211,12 +213,13 @@ struct FeedScrollObserver: NSViewRepresentable {
 
             let phase: FeedScrollPhase
             let bridgeProgrammatic = (bridge?.programmaticUntil ?? .distantPast) > Date()
-            if isProgrammatic || bridgeProgrammatic {
-                phase = .programmatic
-            } else if isLiveScrolling {
+            // A layout-induced bounds notification is not a wheel gesture.
+            if isLiveScrolling {
                 phase = .userScrolling
-            } else if let lastBoundsChangeAt, Date().timeIntervalSince(lastBoundsChangeAt) < 0.22 {
+            } else if settlingGesture {
                 phase = .inertial
+            } else if bridgeProgrammatic {
+                phase = .programmatic
             } else {
                 phase = .idle
             }

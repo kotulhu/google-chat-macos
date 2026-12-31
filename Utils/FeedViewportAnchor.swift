@@ -98,7 +98,7 @@ final class FeedViewportAnchorController {
     private var lastRestoreAt: Date?
     private var lastUserScrollAt: Date?
     private var pendingRestore: DispatchWorkItem?
-    private var pendingDeltaY: CGFloat = 0
+    private weak var geometry: FeedGeometry?
 #if DEBUG
     private var layoutPassCountSinceReset: Int = 0
 #endif
@@ -114,7 +114,7 @@ final class FeedViewportAnchorController {
         content = .zero
         isPinnedToBottom = true
         anchorID = Self.bottomSentinelID
-        pendingDeltaY = 0
+        geometry?.releaseAnchor()
         mode = FeedScrollMode.current()
         visibility.mode = mode
         visibility.intersectingIDs = []
@@ -126,10 +126,11 @@ final class FeedViewportAnchorController {
     /// Call before `scrollTo` from a button or quote tap so the next layout
     /// pass recaptures the new target instead of yanking back to the old one.
     func beginProgrammaticScroll() {
+        FeedDiagnostics.shared.jump()
         ignoreUntil = Date().addingTimeInterval(0.4)
         pendingRestore?.cancel()
         pendingRestore = nil
-        pendingDeltaY = 0
+        geometry?.releaseAnchor()
     }
 
     /// Applies a debug-menu strategy switch immediately, without restarting.
@@ -139,7 +140,7 @@ final class FeedViewportAnchorController {
         guard newMode != mode else { return }
         pendingRestore?.cancel()
         pendingRestore = nil
-        pendingDeltaY = 0
+        geometry?.releaseAnchor()
         mode = newMode
         visibility.mode = newMode
 #if DEBUG
@@ -161,7 +162,8 @@ final class FeedViewportAnchorController {
     }
 
     /// Ingests a layout snapshot.
-    func handle(_ snapshot: FeedLayoutSnapshot, proxy: ScrollViewProxy) {
+    func handle(_ snapshot: FeedLayoutSnapshot, proxy: ScrollViewProxy, geometry: FeedGeometry) {
+        self.geometry = geometry
 #if DEBUG
         layoutPassCountSinceReset += 1
 #endif
@@ -223,17 +225,7 @@ final class FeedViewportAnchorController {
             // Observation: keep legacy behavior, logs above are the dry-run output.
             handleLegacy(layoutChanged: layoutChanged, proxy: proxy)
         case .newRules:
-            handleNewRules(
-                snapshot: snapshot,
-                previousHeights: previousHeights,
-                previousFrames: previousFrames,
-                layoutChanged: layoutChanged,
-                rowHeightChanged: rowHeightChanged,
-                contentHeightChanged: contentHeightChanged,
-                userScrollingNow: userScrollingNow,
-                pinnedNow: pinnedNow,
-                proxy: proxy
-            )
+            applyGeometry(geometry, previousFrames: previousFrames, proxy: proxy)
         }
     }
 
@@ -245,7 +237,6 @@ final class FeedViewportAnchorController {
             if isPinnedToBottomNow(bridgeState: scrollBridge?.state) {
                 scrollToBottom(proxy: proxy, reason: "restore_new_mode")
             }
-            // Not pinned: no anchor-id restore in new mode.
         }
     }
 
@@ -259,122 +250,63 @@ final class FeedViewportAnchorController {
         }
     }
 
-    private func handleNewRules(
-        snapshot: FeedLayoutSnapshot,
-        previousHeights: [String: CGFloat],
-        previousFrames: [String: CGRect],
-        layoutChanged: Bool,
-        rowHeightChanged: Bool,
-        contentHeightChanged: Bool,
-        userScrollingNow: Bool,
-        pinnedNow: Bool,
-        proxy: ScrollViewProxy
-    ) {
-        isPinnedToBottom = pinnedNow
-        anchorID = Self.bottomSentinelID
-
-        guard layoutChanged else {
-            pendingRestore?.cancel()
-            pendingRestore = nil
-            pendingDeltaY = 0
-            return
-        }
-
-        // During user scroll/inertia: forbid any programmatic shifts.
-        if userScrollingNow {
-            pendingRestore?.cancel()
-            pendingRestore = nil
-            pendingDeltaY = 0
-#if DEBUG
-            logAction("deferred_user_scrolling", deltaY: 0, userScrollingNow: true, pinnedNow: pinnedNow)
-#endif
-            return
-        }
-        // Step 3: no fixed 0.4s ignore window in newRules; settle debounce in
-        // scheduleBottomRestore() decides when to scroll. Keep ignore only for
-        // legacy/observation paths (handled elsewhere).
-
-        if pinnedNow {
-            pendingDeltaY = 0
-            scheduleBottomRestore(proxy: proxy)
-            return
-        }
-
-        // Not pinned: compensate above-viewport changes by delta; never store anchor id.
-        let delta = computeAboveViewportDelta(
-            snapshot: snapshot,
-            previousHeights: previousHeights,
-            previousFrames: previousFrames
-        )
-        guard abs(delta) > 0.5 else {
-            pendingDeltaY = 0
-            return
-        }
-        pendingDeltaY += delta
-        let deltaToApply = pendingDeltaY
+    private func applyGeometry(_ geometry: FeedGeometry, previousFrames: [String: CGRect], proxy: ScrollViewProxy) {
+        guard viewport.height > 1, content.height > 0, !frames.isEmpty else { return }
         pendingRestore?.cancel()
+        pendingRestore = nil
+        let moving = scrollBridge?.isUserOrInertialScrolling == true
+        let explicitJump = (ignoreUntil ?? .distantPast) > Date()
+        let correction = geometry.update(frames: frames, viewport: viewport, content: content,
+                                         scrolling: moving || explicitJump, slack: Self.bottomSlack)
+        isPinnedToBottom = geometry.pinned
+        anchorID = geometry.pinned ? Self.bottomSentinelID : (geometry.anchorID ?? Self.bottomSentinelID)
+        if FeedDiagnostics.shared.enabled {
+            let action: String
+            var requested: CGFloat = 0
+            switch correction {
+            case .none: action = "none"
+            case .bottom: action = "bottom"; requested = max(0, content.maxY - viewport.maxY)
+            case .shift(let delta): action = "shift"; requested = delta
+            case .reveal: action = "reveal"
+            }
+            FeedDiagnostics.shared.layout(frames: frames, viewport: viewport, content: content,
+                anchor: geometry.anchorID, pinned: geometry.pinned, moving: moving || explicitJump,
+                action: action, requested: requested, previousFrames: previousFrames)
+        }
+        guard correction != .none else { return }
+
+        // Coalesce layout passes into one correction before the next display.
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            guard !self.isUserScrollingNow(bridgeState: self.scrollBridge?.state) else {
-#if DEBUG
-                self.logAction("deferred_user_scrolling", deltaY: deltaToApply, userScrollingNow: true, pinnedNow: self.isPinnedToBottomNow(bridgeState: self.scrollBridge?.state))
-#endif
+            guard self.scrollBridge?.isUserOrInertialScrolling != true else {
+                geometry.releaseAnchor()
                 return
             }
-            if self.isPinnedToBottomNow(bridgeState: self.scrollBridge?.state) {
-                self.pendingDeltaY = 0
-                self.scrollToBottom(proxy: proxy, reason: "bottom_after_layout")
-                return
-            }
-            self.lastRestoreAt = Date()
-            self.pendingDeltaY = 0
-            self.scrollBridge?.scrollBy(deltaY: deltaToApply)
+            let before = self.scrollBridge?.currentOffset
+            var usesProxy = before == nil
+            switch correction {
+            case .none: break
+            case .bottom:
+                self.scrollToBottom(proxy: proxy, reason: "follow_bottom")
+            case .reveal(let id):
+                usesProxy = true
+                proxy.scrollTo(id, anchor: .top)
+            case .shift(let delta):
+                if self.scrollBridge?.isAttached == true {
 #if DEBUG
-            self.logAction("compensate_above_delta", deltaY: deltaToApply, userScrollingNow: false, pinnedNow: false)
+                    self.logAction("restore_reading_offset", deltaY: delta, userScrollingNow: false, pinnedNow: false)
 #endif
+                    self.scrollBridge?.scrollBy(deltaY: delta)
+                } else if let id = geometry.anchorID {
+                    geometry.releaseAnchor()
+                    proxy.scrollTo(id, anchor: .top)
+                }
+            }
+            let actual = before.flatMap { old in self.scrollBridge?.currentOffset.map { $0 - old } }
+            FeedDiagnostics.shared.applied(actual, proxy: usesProxy)
         }
         pendingRestore = work
         DispatchQueue.main.async(execute: work)
-    }
-
-    private func computeAboveViewportDelta(
-        snapshot: FeedLayoutSnapshot,
-        previousHeights: [String: CGFloat],
-        previousFrames: [String: CGRect]
-    ) -> CGFloat {
-        let vp = snapshot.viewport != .zero ? snapshot.viewport : viewport
-        guard vp.height > 1 else { return 0 }
-        var delta: CGFloat = 0
-
-        for (id, frame) in snapshot.frames {
-            if let oldHeight = previousHeights[id] {
-                let newHeight = frame.height
-                let d = newHeight - oldHeight
-                guard abs(d) > 0.5 else { continue }
-                let oldFrame = previousFrames[id] ?? frame
-                // Classify by previous frame (before this layout pass effect is visible).
-                if oldFrame.maxY <= vp.minY + 1 {
-                    delta += d // above viewport
-                }
-                // intersects/below: no compensation in new mode.
-            } else {
-                // Newly materialized row. If it is fully above viewport, its
-                // insertion pushes visible content down by its height.
-                if frame.maxY <= vp.minY + 1 {
-                    delta += frame.height
-                }
-            }
-        }
-
-        // Rows removed above viewport (rare) should compensate in opposite direction.
-        for (id, oldFrame) in previousFrames {
-            guard snapshot.frames[id] == nil else { continue }
-            guard let oldHeight = previousHeights[id] else { continue }
-            if oldFrame.maxY <= vp.minY + 1 {
-                delta -= oldHeight
-            }
-        }
-        return delta
     }
 
     private func isUserScrollingNow(bridgeState: FeedScrollState?) -> Bool {
@@ -407,18 +339,16 @@ final class FeedViewportAnchorController {
         updateVisibility(viewportRect: vp)
     }
 
-    /// Refreshes visibility from the scroll bridge (called on scroll state changes).
-    /// Uses bridge viewport metrics when available so deferral releases after scroll.
+    /// Both rectangles are in the named SwiftUI space. AppKit's document
+    /// offset cannot be used as a viewport origin in this space.
     func updateVisibilityFromBridgeState() {
-        let bridge = scrollBridge?.state
-        let vp: CGRect
-        if let bridge, bridge.contentHeight > 1, bridge.viewportHeight > 1 {
-            let minY = max(0, bridge.contentHeight - bridge.viewportHeight - bridge.distanceToBottom)
-            vp = CGRect(x: 0, y: minY, width: max(viewport.width, 1), height: bridge.viewportHeight)
-        } else {
-            vp = viewport
+        if scrollBridge?.isUserOrInertialScrolling == true && mode == .newRules {
+            pendingRestore?.cancel()
+            pendingRestore = nil
+            _ = geometry?.update(frames: frames, viewport: viewport, content: content,
+                                 scrolling: true, slack: Self.bottomSlack)
         }
-        updateVisibility(viewportRect: vp)
+        updateVisibility(viewportRect: viewport)
     }
 
     private func updateVisibility(viewportRect: CGRect) {
@@ -452,25 +382,6 @@ final class FeedViewportAnchorController {
             }
 #endif
         }
-    }
-
-    private func scheduleBottomRestore(proxy: ScrollViewProxy) {
-        if let lastRestoreAt, Date().timeIntervalSince(lastRestoreAt) < 0.05 { return }
-        guard viewport.height > 1 || (scrollBridge?.state.viewportHeight ?? 0) > 1 else { return }
-        let distance = scrollBridge?.state.distanceToBottom ?? (contentBottom - viewport.maxY)
-        guard distance > Self.driftThreshold else { return }
-        // Step 3: wait for layout to settle (height quiet for ~120ms) instead of
-        // scrolling immediately during a burst of layout passes.
-        pendingRestore?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            // Re-check distance after settle.
-            let d = self.scrollBridge?.state.distanceToBottom ?? (self.contentBottom - self.viewport.maxY)
-            guard d > Self.driftThreshold else { return }
-            self.scrollToBottom(proxy: proxy, reason: "pinned_bottom_settled")
-        }
-        pendingRestore = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
     }
 
     private func scrollToBottom(proxy: ScrollViewProxy, reason: String) {
